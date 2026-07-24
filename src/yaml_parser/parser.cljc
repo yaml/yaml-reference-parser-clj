@@ -9,14 +9,16 @@
 ;; TRACE flag from environment
 (def TRACE
   #?(:clj (Boolean/parseBoolean (or (env "TRACE") "false"))
-     :glj (= (os.Getenv "TRACE") "true")))
+     :glj (= (os.Getenv "TRACE") "true")
+     :lg (= (env "TRACE") "true")))
 
 ;; Packrat memoization of flow-context rules. Disabled under TRACE
 ;; (memo hits skip subtree execution, which would change trace output)
 ;; and via YAML_PARSER_NO_MEMO=1 (A/B escape hatch).
 (def MEMO
   #?(:clj (and (not TRACE) (nil? (env "YAML_PARSER_NO_MEMO")))
-     :glj false))
+     :glj false
+     :lg (and (not TRACE) (nil? (env "YAML_PARSER_NO_MEMO")))))
 
 ;; Fast paths in call skip per-frame bookkeeping (state frame, receive
 ;; dispatch, memo gate) for calls whose dispatch node is nil, i.e.
@@ -33,7 +35,8 @@
 ;; output) and via YAML_PARSER_NO_GATE=1 (A/B escape hatch).
 (def GATE
   #?(:clj (and (not TRACE) (nil? (env "YAML_PARSER_NO_GATE")))
-     :glj false))
+     :glj false
+     :lg (and (not TRACE) (nil? (env "YAML_PARSER_NO_GATE")))))
 
 ;; Rules safe for memoization: flow-context productions whose results
 ;; depend only on (pos, args, doc flag, receiver-cache depth) plus the
@@ -62,7 +65,30 @@
 ;; dispatch node (see build-cb-roots/frame-node); :full marks subtrees
 ;; whose exact frame-stack shape is load-bearing (set* ancestor walks,
 ;; p/match scans), disabling the frameless fast path inside them.
-(defrecord StateFrame [name node doc lvl beg end m t full])
+#?(:clj
+   (defrecord StateFrame [name node doc lvl beg end m t full])
+   :glj
+   (defn ->StateFrame [name node doc lvl beg end m t full]
+     {:name name
+      :node node
+      :doc doc
+      :lvl lvl
+      :beg beg
+      :end end
+      :m m
+      :t t
+      :full full})
+   :lg
+   (defn ->StateFrame [name node doc lvl beg end m t full]
+     {:name name
+      :node node
+      :doc doc
+      :lvl lvl
+      :beg beg
+      :end end
+      :m m
+      :t t
+      :full full}))
 
 ;; Default state when stack is empty
 (def default-state
@@ -317,8 +343,10 @@
          (when-not (fn? func)
            (FAIL (str "Bad call type '" (typeof* func) "' for '" func "'")))
 
-         (let [fmeta #?(:clj (meta func) :glj nil)
-               trace (or #?(:clj (:trace fmeta) :glj (func-name func))
+         (let [fmeta #?(:clj (meta func) :glj nil :lg (meta func))
+               trace (or #?(:clj (:trace fmeta)
+                            :glj (func-name func)
+                            :lg (:trace fmeta))
                          (str func))
                curr (state-curr parser)
                node (frame-node parser (:node curr) trace)
@@ -518,7 +546,13 @@
                      (when prefix
                        (let [after (subs remaining (count prefix))]
                          (or (empty? after)
-                             (re-find #"^\s" after)))))))))
+                             (re-find #"^\s" after)))))
+              :lg (let [remaining (subs @(:input parser) @(:pos parser))
+                        prefix (re-find #"^(?:---|\.\.\.)" remaining)]
+                    (when prefix
+                      (let [after (subs remaining (count prefix))]
+                        (or (empty? after)
+                            (re-find #"^\s" after)))))))))
 
 ;; Codepoint membership in a flat [lo0 hi0 lo1 hi1 ...] sorted range
 ;; vector, shared by the gate predicates and fused scanners below.
@@ -541,7 +575,8 @@
     (when-not (the-end parser)
       (let [cp #?(:clj (Character/codePointAt
                         ^String @(:input parser) (int @(:pos parser)))
-                  :glj (int (nth @(:input parser) @(:pos parser))))
+                  :glj (int (nth @(:input parser) @(:pos parser)))
+                  :lg (int (nth @(:input parser) @(:pos parser))))
             n (count ranges)]
         (loop [i 0]
           (when (< i n)
@@ -587,7 +622,8 @@
               :else
               (in-ranges? #?(:clj (Character/codePointAt
                                    ^String input (int i))
-                             :glj (int (nth input i)))
+                             :glj (int (nth input i))
+                             :lg (int (nth input i)))
                           ranges n))))))
     true))
 
@@ -617,7 +653,8 @@
                   (recur (inc i))
                   (in-ranges? #?(:clj (Character/codePointAt
                                        ^String input (int i))
-                                 :glj (int (nth input i)))
+                                 :glj (int (nth input i))
+                                 :lg (int (nth input i)))
                               ranges n)))))))
     true))
 
@@ -656,7 +693,8 @@
 ;; Public because the generated grammar marks fused class rules too.
 (defn leaf* [f]
   #?(:clj (vary-meta f assoc :leaf true)
-     :glj f))
+     :glj f
+     :lg (vary-meta f assoc :leaf true)))
 
 ;; Fused nb-ns-plain-in-line(c) scanner: ( s-white* ns-plain-char(c) )*
 ;; as one leaf matcher. safe is the context's ns-plain-safe class,
@@ -699,23 +737,27 @@
                                       (= (nth input (dec q)) \newline))
                                   #?(:clj (doc-end-marker? input q)
                                      :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
-                                                   (subs input q)))))
+                                                   (subs input q))
+                                     :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
+                                                  (subs input q)))))
                        0
                        (let [cp #?(:clj (Character/codePointAt
                                          ^String input (int q))
-                                   :glj (int (nth input q)))]
+                                   :glj (int (nth input q))
+                                   :lg (int (nth input q)))]
                          (cond
                            (and (in-ranges? cp safe sn)
                                 (not= cp 0x3A)
                                 (not= cp 0x23))
-                           #?(:clj (Character/charCount cp) :glj 1)
+                           #?(:clj (Character/charCount cp) :glj 1 :lg 1)
 
                            (= cp 0x23)
                            (if (and (pos? q)
                                     (in-ranges?
                                      #?(:clj (Character/codePointAt
                                               ^String input (int (dec q)))
-                                        :glj (int (nth input (dec q))))
+                                        :glj (int (nth input (dec q)))
+                                        :lg (int (nth input (dec q))))
                                      ns-ranges nn))
                              1
                              0)
@@ -725,7 +767,8 @@
                                     (in-ranges?
                                      #?(:clj (Character/codePointAt
                                               ^String input (int (inc q)))
-                                        :glj (int (nth input (inc q))))
+                                        :glj (int (nth input (inc q)))
+                                        :lg (int (nth input (inc q))))
                                      safe sn))
                              1
                              0)
@@ -766,11 +809,14 @@
                               (= (nth input (dec cur)) \newline))
                           #?(:clj (doc-end-marker? input cur)
                              :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
-                                           (subs input cur)))))
+                                           (subs input cur))
+                             :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
+                                          (subs input cur)))))
                (finish cur commit)
                (let [cp #?(:clj (Character/codePointAt
                                  ^String input (int cur))
-                           :glj (int (nth input cur)))]
+                           :glj (int (nth input cur))
+                           :lg (int (nth input cur)))]
                  (cond
                    (= cp 0x27)
                    (if (and (< (inc cur) end)
@@ -780,7 +826,8 @@
 
                    (in-ranges? cp ranges n)
                    (let [nxt (+ cur #?(:clj (Character/charCount cp)
-                                       :glj 1))]
+                                       :glj 1
+                                       :lg 1))]
                      (if (or keep
                              (not (or (= cp 0x20) (= cp 0x9))))
                        (recur nxt nxt)
@@ -801,7 +848,8 @@
         (if (and (< pos end)
                  (in-ranges? #?(:clj (Character/codePointAt
                                       ^String input (int pos))
-                                :glj (int (nth input pos)))
+                                :glj (int (nth input pos))
+                                :lg (int (nth input pos)))
                              ranges n))
           (recur (inc i))
           false)))))
@@ -842,18 +890,22 @@
                               (= (nth input (dec cur)) \newline))
                           #?(:clj (doc-end-marker? input cur)
                              :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
-                                           (subs input cur)))))
+                                           (subs input cur))
+                             :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
+                                          (subs input cur)))))
                (finish cur commit)
                (let [cp #?(:clj (Character/codePointAt
                                  ^String input (int cur))
-                           :glj (int (nth input cur)))]
+                           :glj (int (nth input cur))
+                           :lg (int (nth input cur)))]
                  (cond
                    (= cp 0x5C)
                    (let [q (inc cur)
                          c2 (when (< q end)
                               #?(:clj (Character/codePointAt
                                        ^String input (int q))
-                                 :glj (int (nth input q))))
+                                 :glj (int (nth input q))
+                                 :lg (int (nth input q))))
                          w (cond
                              (nil? c2) 0
                              (in-ranges? c2 esc en) 2
@@ -870,7 +922,8 @@
 
                    (in-ranges? cp ranges n)
                    (let [nxt (+ cur #?(:clj (Character/charCount cp)
-                                       :glj 1))]
+                                       :glj 1
+                                       :lg 1))]
                      (if (or keep
                              (not (or (= cp 0x20) (= cp 0x9))))
                        (recur nxt nxt)
@@ -954,7 +1007,9 @@
                          (and doc (line-start? pos)
                               #?(:clj (doc-end-marker? input pos)
                                  :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
-                                               (subs input pos)))))
+                                               (subs input pos))
+                                 :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
+                                              (subs input pos)))))
                ;; s-separate-in-line: whites+ (guarded by the marker
                ;; check at entry, like the original per-char leaves),
                ;; or zero-width at a line start. Returns end pos or
@@ -980,10 +1035,12 @@
                               (if (< i end)
                                 (let [cp #?(:clj (Character/codePointAt
                                                   ^String input (int i))
-                                            :glj (int (nth input i)))]
+                                            :glj (int (nth input i))
+                                            :lg (int (nth input i)))]
                                   (if (in-ranges? cp nb-ranges nn)
                                     (recur (+ i #?(:clj (Character/charCount cp)
-                                                   :glj 1)))
+                                                   :glj 1
+                                                   :lg 1)))
                                     i))
                                 i))
                             pos))
@@ -1135,9 +1192,11 @@
   (or (get @rng-cache [low high])
       (let [trace (str "rng(" (stringify low) "," (stringify high) ")")
             lo #?(:clj (Character/codePointAt ^String low 0)
-                  :glj (int (first low)))
+                  :glj (int (first low))
+                  :lg (int (first low)))
             hi #?(:clj (Character/codePointAt ^String high 0)
-                  :glj (int (first high)))
+                  :glj (int (first high))
+                  :lg (int (first high)))
             f (leaf*
                (name* trace
                  (fn rng-fn [p]
@@ -1145,10 +1204,12 @@
                      (let [input @(:input p)
                            pos @(:pos p)
                            cp #?(:clj (Character/codePointAt ^String input pos)
-                                 :glj (int (nth input pos)))]
+                                 :glj (int (nth input pos))
+                                 :lg (int (nth input pos)))]
                        (when (and (>= cp lo) (<= cp hi))
                          (vswap! (:pos p) + #?(:clj (Character/charCount cp)
-                                                :glj 1))
+                                                :glj 1
+                                                :lg 1))
                          true))))
                  trace))]
         (vswap! rng-cache assoc [low high] f)
@@ -1185,18 +1246,21 @@
                               (= (nth input (dec pos)) \newline))
                           #?(:clj (doc-end-marker? input pos)
                              :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
-                                           (subs input pos)))))
+                                           (subs input pos))
+                             :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
+                                          (subs input pos)))))
                (do (vreset! (:pos p) pos)
                    (or (>= cnt min)
                        (do (vreset! (:pos p) pos0) false)))
                (let [cp #?(:clj (Character/codePointAt input pos)
-                           :glj (int (nth input pos)))
+                           :glj (int (nth input pos))
+                           :lg (int (nth input pos)))
                      w (loop [i 0]
                          (if (< i n)
                            (if (< cp (nth ranges i))
                              0
                              (if (<= cp (nth ranges (inc i)))
-                               #?(:clj (Character/charCount cp) :glj 1)
+                               #?(:clj (Character/charCount cp) :glj 1 :lg 1)
                                (recur (+ i 2))))
                            0))]
                  (if (zero? w)
@@ -1224,7 +1288,8 @@
            (let [input @(:input p)
                  pos @(:pos p)
                  cp #?(:clj (Character/codePointAt ^String input pos)
-                       :glj (int (nth input pos)))]
+                       :glj (int (nth input pos))
+                       :lg (int (nth input pos)))]
              (loop [i 0]
                (when (< i n)
                  (if (< cp (nth ranges i))
@@ -1232,7 +1297,8 @@
                    (if (<= cp (nth ranges (inc i)))
                      (do (vswap! (:pos p) +
                                  #?(:clj (Character/charCount cp)
-                                    :glj 1))
+                                    :glj 1
+                                    :lg 1))
                          true)
                      (recur (+ i 2)))))))))
        "chars"))))
@@ -1545,7 +1611,11 @@
   "Index of the first non-space char at or after pos."
   [^String input pos len]
   (loop [i (long pos)]
-    (if (and (< i len) (= (.charAt input i) \space))
+    (if (and (< i len)
+             (= #?(:clj (.charAt input i)
+                   :glj (nth input i)
+                   :lg (nth input i))
+                \space))
       (recur (inc i))
       i)))
 
@@ -1557,9 +1627,13 @@
   (when COUNT (count! :auto-detect-indent))
   (let [pos (long @(:pos parser))
         ^String input @(:input parser)
-        len (.length input)
+        len #?(:clj (.length input)
+               :glj (count input)
+               :lg (count input))
         in-seq (and (> pos 0)
-                    (let [c (.charAt input (dec pos))]
+                    (let [c #?(:clj (.charAt input (dec pos))
+                               :glj (nth input (dec pos))
+                               :lg (nth input (dec pos)))]
                       (or (= c \-) (= c \?) (= c \:))))
         [pre-len m-raw]
         (loop [line-start pos]
@@ -1567,14 +1641,24 @@
                 ;; A pre line is spaces, an optional #comment, then \n
                 nl (cond
                      (and (< sp-end len)
-                          (= (.charAt input sp-end) \newline))
+                          (= #?(:clj (.charAt input sp-end)
+                                :glj (nth input sp-end)
+                                :lg (nth input sp-end))
+                             \newline))
                      sp-end
 
                      (and (< sp-end len)
-                          (= (.charAt input sp-end) \#))
+                          (= #?(:clj (.charAt input sp-end)
+                                :glj (nth input sp-end)
+                                :lg (nth input sp-end))
+                             \#))
                      (let [j (loop [j sp-end]
                                (if (and (< j len)
-                                        (not= (.charAt input j) \newline))
+                                        (not=
+                                         #?(:clj (.charAt input j)
+                                            :glj (nth input j)
+                                            :lg (nth input j))
+                                         \newline))
                                  (recur (inc j))
                                  j))]
                        (when (< j len) j))
@@ -1599,12 +1683,17 @@
    (when COUNT (count! :auto-detect))
    (let [^String input @(:input parser)
          pos (long @(:pos parser))
-         len (.length input)
+         len #?(:clj (.length input)
+                :glj (count input)
+                :lg (count input))
          n (or n 0)
          first-nl (loop [i pos]
                     (cond
                       (>= i len) nil
-                      (= (.charAt input i) \newline) i
+                      (= #?(:clj (.charAt input i)
+                            :glj (nth input i)
+                            :lg (nth input i))
+                         \newline) i
                       :else (recur (inc i))))
          [max-empty g2-len g3?]
          (if first-nl
@@ -1612,7 +1701,10 @@
                   max-len 0]
              (let [sp-end (scan-spaces input line-start len)]
                (if (and (< sp-end len)
-                        (= (.charAt input sp-end) \newline))
+                        (= #?(:clj (.charAt input sp-end)
+                              :glj (nth input sp-end)
+                              :lg (nth input sp-end))
+                           \newline))
                  (recur (inc sp-end) (max max-len (- sp-end line-start)))
                  [max-len (- sp-end line-start) (< sp-end len)])))
            [0 0 false])
@@ -1662,7 +1754,9 @@
 ;; The grammar namespace requires this one, so TOP is resolved lazily;
 ;; once is enough.
 (def ^:private grammar-top
-  (delay @(requiring-resolve 'yaml-parser.grammar/TOP)))
+  (delay #?(:clj @(requiring-resolve 'yaml-parser.grammar/TOP)
+            :glj @(requiring-resolve 'yaml-parser.grammar/TOP)
+            :lg @(resolve 'yaml-parser.grammar/TOP))))
 
 ;; Main parse function
 (defn parse [parser input]
@@ -1696,7 +1790,7 @@
           (when (< @(:pos parser) @(:end parser))
             (throw (ex-info "Parser finished before end of input" {})))
           true)
-        (catch #?(:clj Exception :glj go/any) e
+        (catch #?(:clj Exception :glj go/any :lg Exception) e
           (trace-flush parser)
           (throw e))))))
 

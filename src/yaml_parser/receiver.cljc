@@ -13,7 +13,8 @@
               (String. (Character/toChars cp))
               (str (char cp))))
      :glj (let [[n _] (strconv.ParseInt hex-val 16 32)]
-            (str (go/rune n)))))
+            (str (go/rune n)))
+     :lg (str (char (read-string (str "16r" hex-val))))))
 
 ;; Event constructors
 (defn stream-start-event []
@@ -525,7 +526,12 @@
                             ;; RE2 lacks lookaheads; capture and reinsert next char
                             (str/replace #"(?m)^(\S.*)\n(\S)" "$1 $2")
                             (str/replace #"(?m)^(\S.*)\n(\n+)" "$1$2")
-                            (str/replace #"(?m)^([ \t]+\S.*)\n(\n+)(\S)" "$1$2$3")))
+                            (str/replace #"(?m)^([ \t]+\S.*)\n(\n+)(\S)" "$1$2$3"))
+                   :lg (-> text
+                           ;; RE2 lacks lookaheads; capture and reinsert next char
+                           (str/replace #"(?m)^(\S.*)\n(\S)" "$1 $2")
+                           (str/replace #"(?m)^(\S.*)\n(\n+)" "$1$2")
+                           (str/replace #"(?m)^([ \t]+\S.*)\n(\n+)(\S)" "$1$2$3")))
            text (str text "\n")
            p (:parser receiver)
            t (:t (parser/state-curr p))
