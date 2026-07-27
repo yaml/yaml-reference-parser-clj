@@ -23,8 +23,7 @@
 ;; where no receiver callback can fire. Disabled under TRACE (frames
 ;; feed trace output) and via YAML_PARSER_NO_FAST=1 (A/B escape hatch).
 (def FAST
-  #?(:clj (and (not TRACE) (nil? (env "YAML_PARSER_NO_FAST")))
-     :glj false))
+  (and (not TRACE) (nil? (env "YAML_PARSER_NO_FAST"))))
 
 ;; Lookahead gates: generated rules whose every alternative starts
 ;; with a known small character set (see GATE-FIRST in
