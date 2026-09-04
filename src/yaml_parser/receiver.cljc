@@ -3,6 +3,8 @@
             [yaml-parser.prelude :refer :all]
             [yaml-parser.parser :as parser]))
 
+#?(:clj (set! *warn-on-reflection* true))
+
 ;; Forward declarations
 (declare push-event check-document-start check-document-end)
 
@@ -125,7 +127,9 @@
                (conj (pop c) (conj last-cache event)))))
     (do
       (when (and (:event event)
-                 (re-find #"(mapping_start|sequence_start|scalar)" (:event event)))
+                 (case (:event event)
+                   ("mapping_start" "sequence_start" "scalar") true
+                   false))
         (check-document-start receiver))
       (send-event receiver event))))
 
@@ -198,52 +202,57 @@
    "\\P" "\u2029"})
 
 ;; Helper for double-quoted string unescaping
+(def ^:private hex "[0-9a-fA-F]")
+(def ^:private hex2-pattern (re-pattern (str "\\\\x(" hex "{2})")))
+(def ^:private hex4-pattern (re-pattern (str "\\\\u(" hex "{4})")))
+(def ^:private hex8-pattern (re-pattern (str "\\\\U(" hex "{8})")))
+(def ^:private dquote-pattern
+  (re-pattern
+    (str "(?:"
+         "\\r\\n"
+         "|(?:\\\\ ?\\r?\\n[ \\t]*)"  ;; end1: line continuation
+         "|(?:[ \\t]*\\r?\\n[ \\t]*)+" ;; end2: folded newlines
+         "|(?:\\\\x(" hex "{2}))"     ;; hex2
+         "|(?:\\\\u(" hex "{4}))"     ;; hex4
+         "|(?:\\\\U(" hex "{8}))"     ;; hex8
+         "|\\\\[\\\\ \"/_0abefnrt\\tvLNP]"
+         ")")))
+
 (defn unescape-double-quoted [text]
-  (let [hex "[0-9a-fA-F]"
-        pattern (re-pattern
-                  (str "(?:"
-                       "\\r\\n"
-                       "|(?:\\\\ ?\\r?\\n[ \\t]*)"  ;; end1: line continuation
-                       "|(?:[ \\t]*\\r?\\n[ \\t]*)+" ;; end2: folded newlines
-                       "|(?:\\\\x(" hex "{2}))"     ;; hex2
-                       "|(?:\\\\u(" hex "{4}))"     ;; hex4
-                       "|(?:\\\\U(" hex "{8}))"     ;; hex8
-                       "|\\\\[\\\\ \"/_0abefnrt\\tvLNP]"
-                       ")"))]
-    (str/replace text pattern
-                 (fn [m]
-                   (let [match (if (string? m) m (first m))]
-                     (cond
-                       ;; hex escapes
-                       (re-matches (re-pattern (str "\\\\x(" hex "{2})")) match)
-                       (let [[_ hex-val] (re-matches (re-pattern (str "\\\\x(" hex "{2})")) match)]
-                         (hex->char hex-val))
+  (str/replace text dquote-pattern
+               (fn [m]
+                 (let [match (if (string? m) m (first m))]
+                   (cond
+                     ;; hex escapes
+                     (re-matches hex2-pattern match)
+                     (let [[_ hex-val] (re-matches hex2-pattern match)]
+                       (hex->char hex-val))
 
-                       (re-matches (re-pattern (str "\\\\u(" hex "{4})")) match)
-                       (let [[_ hex-val] (re-matches (re-pattern (str "\\\\u(" hex "{4})")) match)]
-                         (hex->char hex-val))
+                     (re-matches hex4-pattern match)
+                     (let [[_ hex-val] (re-matches hex4-pattern match)]
+                       (hex->char hex-val))
 
-                       (re-matches (re-pattern (str "\\\\U(" hex "{8})")) match)
-                       (let [[_ hex-val] (re-matches (re-pattern (str "\\\\U(" hex "{8})")) match)]
-                         (hex->char hex-val))
+                     (re-matches hex8-pattern match)
+                     (let [[_ hex-val] (re-matches hex8-pattern match)]
+                       (hex->char hex-val))
 
-                       ;; line continuation
-                       (re-matches #"(?:\\ ?\r?\n[ \t]*)" match)
-                       ""
+                     ;; line continuation
+                     (re-matches #"(?:\\ ?\r?\n[ \t]*)" match)
+                     ""
 
-                       ;; folded newlines: first newline becomes space, rest become \n
-                       (re-matches #"(?:[ \t]*\r?\n[ \t]*)+" match)
-                       (let [;; Replace FIRST newline block with empty (fold to space)
-                             replaced (str/replace-first match #"[ \t]*\r?\n[ \t]*" "")
-                             ;; Replace remaining newline blocks with \n (empty lines)
-                             replaced (str/replace replaced #"[ \t]*\r?\n[ \t]*" "\n")]
-                         (if (empty? replaced) " " replaced))
+                     ;; folded newlines: first newline becomes space, rest become \n
+                     (re-matches #"(?:[ \t]*\r?\n[ \t]*)+" match)
+                     (let [;; Replace FIRST newline block with empty (fold to space)
+                           replaced (str/replace-first match #"[ \t]*\r?\n[ \t]*" "")
+                           ;; Replace remaining newline blocks with \n (empty lines)
+                           replaced (str/replace replaced #"[ \t]*\r?\n[ \t]*" "\n")]
+                       (if (empty? replaced) " " replaced))
 
-                       ;; simple escapes
-                       (contains? unescapes match)
-                       (get unescapes match)
+                     ;; simple escapes
+                     (contains? unescapes match)
+                     (get unescapes match)
 
-                       :else match))))))
+                     :else match)))))
 
 ;; Receiver callbacks
 ;; NOTE: the parser memoizes flow-context rules (parser/memo-rules) and

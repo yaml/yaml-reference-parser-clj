@@ -6,6 +6,22 @@
 ;; Forward declarations
 (declare auto-detect auto-detect-indent trace-start trace-flush)
 
+#?(:clj (set! *warn-on-reflection* true))
+
+;; Input string access. On the JVM these inline to direct String calls
+;; (no RT.nth type dispatch, no reflective codePointAt); elsewhere they
+;; are the portable nth forms they replace.
+#?(:clj (definline char-at [s i]
+          `(.charAt ~(vary-meta s assoc :tag (quote String)) (int ~i)))
+   :glj (defn char-at [s i] (nth s i))
+   :lg (defn char-at [s i] (nth s i)))
+
+#?(:clj (definline cp-at [s i]
+          `(Character/codePointAt ~(vary-meta s assoc :tag (quote String))
+                                  (int ~i)))
+   :glj (defn cp-at [s i] (int (nth s i)))
+   :lg (defn cp-at [s i] (int (nth s i))))
+
 ;; TRACE flag from environment
 (def TRACE
   #?(:clj (Boolean/parseBoolean (or (env "TRACE") "false"))
@@ -511,7 +527,7 @@
         input @(:input parser)]
     (or (= pos 0)
         (>= pos @(:end parser))
-        (= (nth input (dec pos)) \newline))))
+        (= (char-at input (dec pos)) \newline))))
 
 (defn end-of-stream* [parser]
   (>= @(:pos parser) @(:end parser)))
@@ -573,10 +589,7 @@
 (defn ahead? [parser ranges]
   (if GATE
     (when-not (the-end parser)
-      (let [cp #?(:clj (Character/codePointAt
-                        ^String @(:input parser) (int @(:pos parser)))
-                  :glj (int (nth @(:input parser) @(:pos parser)))
-                  :lg (int (nth @(:input parser) @(:pos parser))))
+      (let [cp (cp-at @(:input parser) @(:pos parser))
             n (count ranges)]
         (loop [i 0]
           (when (< i n)
@@ -606,7 +619,7 @@
       (loop [i (long @(:pos parser))]
         (if (>= i end)
           false
-          (let [ch (nth input i)]
+          (let [ch (char-at input i)]
             (cond
               (or (= ch \space) (= ch \tab)
                   (= ch \newline) (= ch \return))
@@ -615,15 +628,12 @@
               (= ch \#)
               (recur (long (loop [j (inc i)]
                              (if (and (< j end)
-                                      (not= (nth input j) \newline))
+                                      (not= (char-at input j) \newline))
                                (recur (inc j))
                                j))))
 
               :else
-              (in-ranges? #?(:clj (Character/codePointAt
-                                   ^String input (int i))
-                             :glj (int (nth input i))
-                             :lg (int (nth input i)))
+              (in-ranges? (cp-at input i)
                           ranges n))))))
     true))
 
@@ -644,17 +654,14 @@
           pos (long @(:pos parser))
           n (count ranges)]
       (or (zero? pos)
-          (= (nth input (dec pos)) \newline)
+          (= (char-at input (dec pos)) \newline)
           (loop [i pos]
             (if (>= i end)
               false
-              (let [ch (nth input i)]
+              (let [ch (char-at input i)]
                 (if (or (= ch \space) (= ch \tab))
                   (recur (inc i))
-                  (in-ranges? #?(:clj (Character/codePointAt
-                                       ^String input (int i))
-                                 :glj (int (nth input i))
-                                 :lg (int (nth input i)))
+                  (in-ranges? (cp-at input i)
                               ranges n)))))))
     true))
 
@@ -724,27 +731,24 @@
                end (long @(:end p))
                doc (:doc (state-curr p))]
            (loop [pos (long @(:pos p))]
-             (let [q (loop [i pos]
-                       (if (< i end)
-                         (let [ch (nth input i)]
-                           (if (or (= ch \space) (= ch \tab))
-                             (recur (inc i))
-                             i))
-                         i))
+             (let [q (long (loop [i pos]
+                               (if (< i end)
+                                 (let [ch (char-at input i)]
+                                   (if (or (= ch \space) (= ch \tab))
+                                     (recur (inc i))
+                                     i))
+                                 i)))
                    w (if (or (>= q end)
                              (and doc
                                   (or (zero? q)
-                                      (= (nth input (dec q)) \newline))
+                                      (= (char-at input (dec q)) \newline))
                                   #?(:clj (doc-end-marker? input q)
                                      :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
                                                    (subs input q))
                                      :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
                                                   (subs input q)))))
                        0
-                       (let [cp #?(:clj (Character/codePointAt
-                                         ^String input (int q))
-                                   :glj (int (nth input q))
-                                   :lg (int (nth input q)))]
+                       (let [cp (cp-at input q)]
                          (cond
                            (and (in-ranges? cp safe sn)
                                 (not= cp 0x3A)
@@ -754,10 +758,7 @@
                            (= cp 0x23)
                            (if (and (pos? q)
                                     (in-ranges?
-                                     #?(:clj (Character/codePointAt
-                                              ^String input (int (dec q)))
-                                        :glj (int (nth input (dec q)))
-                                        :lg (int (nth input (dec q))))
+                                     (cp-at input (dec q))
                                      ns-ranges nn))
                              1
                              0)
@@ -765,10 +766,7 @@
                            (= cp 0x3A)
                            (if (and (< (inc q) end)
                                     (in-ranges?
-                                     #?(:clj (Character/codePointAt
-                                              ^String input (int (inc q)))
-                                        :glj (int (nth input (inc q)))
-                                        :lg (int (nth input (inc q))))
+                                     (cp-at input (inc q))
                                      safe sn))
                              1
                              0)
@@ -777,7 +775,7 @@
                (if (zero? w)
                  (do (vreset! (:pos p) pos)
                      true)
-                 (recur (+ q w)))))))
+                 (recur (+ q (long w))))))))
        "plain+"))))
 
 ;; Fused single-quoted content scanner, covering nb-single-one-line
@@ -806,21 +804,18 @@
              (if (or (>= cur end)
                      (and doc
                           (or (zero? cur)
-                              (= (nth input (dec cur)) \newline))
+                              (= (char-at input (dec cur)) \newline))
                           #?(:clj (doc-end-marker? input cur)
                              :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
                                            (subs input cur))
                              :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
                                           (subs input cur)))))
                (finish cur commit)
-               (let [cp #?(:clj (Character/codePointAt
-                                 ^String input (int cur))
-                           :glj (int (nth input cur))
-                           :lg (int (nth input cur)))]
+               (let [cp (cp-at input cur)]
                  (cond
                    (= cp 0x27)
                    (if (and (< (inc cur) end)
-                            (= (nth input (inc cur)) \'))
+                            (= (char-at input (inc cur)) \'))
                      (recur (+ cur 2) (+ cur 2))
                      (finish cur commit))
 
@@ -846,10 +841,7 @@
       true
       (let [pos (+ from i)]
         (if (and (< pos end)
-                 (in-ranges? #?(:clj (Character/codePointAt
-                                      ^String input (int pos))
-                                :glj (int (nth input pos))
-                                :lg (int (nth input pos)))
+                 (in-ranges? (cp-at input pos)
                              ranges n))
           (recur (inc i))
           false)))))
@@ -887,25 +879,19 @@
              (if (or (>= cur end)
                      (and doc
                           (or (zero? cur)
-                              (= (nth input (dec cur)) \newline))
+                              (= (char-at input (dec cur)) \newline))
                           #?(:clj (doc-end-marker? input cur)
                              :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
                                            (subs input cur))
                              :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
                                           (subs input cur)))))
                (finish cur commit)
-               (let [cp #?(:clj (Character/codePointAt
-                                 ^String input (int cur))
-                           :glj (int (nth input cur))
-                           :lg (int (nth input cur)))]
+               (let [cp (cp-at input cur)]
                  (cond
                    (= cp 0x5C)
                    (let [q (inc cur)
                          c2 (when (< q end)
-                              #?(:clj (Character/codePointAt
-                                       ^String input (int q))
-                                 :glj (int (nth input q))
-                                 :lg (int (nth input q))))
+                              (cp-at input q))
                          w (cond
                              (nil? c2) 0
                              (in-ranges? c2 esc en) 2
@@ -918,7 +904,8 @@
                              :else 0)]
                      (if (zero? w)
                        (finish cur commit)
-                       (recur (+ cur w) (+ cur w))))
+                       (let [nxt (+ cur (long w))]
+                         (recur nxt nxt))))
 
                    (in-ranges? cp ranges n)
                    (let [nxt (+ cur #?(:clj (Character/charCount cp)
@@ -951,7 +938,7 @@
          (let [input @(:input p)
                end (long @(:end p))]
            (loop [i (long @(:pos p))]
-             (if (and (< i end) (= (nth input i) \space))
+             (if (and (< i end) (= (char-at input i) \space))
                (recur (inc i))
                (vreset! (:pos p) i)))))
        true)
@@ -967,14 +954,14 @@
              pos (long @(:pos p))
              w (loop [i pos]
                  (if (and (< i end)
-                          (let [ch (nth input i)]
+                          (let [ch (char-at input i)]
                             (or (= ch \space) (= ch \tab))))
                    (recur (inc i))
                    (- i pos)))]
          (cond
            (pos? w) (do (vreset! (:pos p) (+ pos w)) true)
            (or (zero? pos)
-               (= (nth input (dec pos)) \newline)) true
+               (= (char-at input (dec pos)) \newline)) true
            :else false)))
      "sep+")))
 
@@ -1002,7 +989,7 @@
   (let [end (long end)
         line-start? (fn [pos]
                              (or (zero? pos)
-                                 (= (nth input (dec pos)) \newline)))
+                                 (= (char-at input (dec pos)) \newline)))
                marker? (fn [pos]
                          (and doc (line-start? pos)
                               #?(:clj (doc-end-marker? input pos)
@@ -1019,7 +1006,7 @@
                                    0
                                    (loop [i pos]
                                      (if (and (< i end)
-                                              (let [ch (nth input i)]
+                                              (let [ch (char-at input i)]
                                                 (or (= ch \space)
                                                     (= ch \tab))))
                                        (recur (inc i))
@@ -1029,14 +1016,11 @@
                ;; optional c-nb-comment-text; always returns a pos
                text-end (fn [pos]
                           (if (and (< pos end)
-                                   (= (nth input pos) \#)
+                                   (= (char-at input pos) \#)
                                    (not (marker? pos)))
                             (loop [i (inc pos)]
                               (if (< i end)
-                                (let [cp #?(:clj (Character/codePointAt
-                                                  ^String input (int i))
-                                            :glj (int (nth input i))
-                                            :lg (int (nth input i)))]
+                                (let [cp (cp-at input i)]
                                   (if (in-ranges? cp nb-ranges nn)
                                     (recur (+ i #?(:clj (Character/charCount cp)
                                                    :glj 1
@@ -1049,10 +1033,10 @@
                          (cond
                            (>= pos end) pos
                            (marker? pos) nil
-                           (= (nth input pos) \newline) (inc pos)
-                           (= (nth input pos) \return)
+                           (= (char-at input pos) \newline) (inc pos)
+                           (= (char-at input pos) \return)
                            (if (and (< (inc pos) end)
-                                    (= (nth input (inc pos)) \newline))
+                                    (= (char-at input (inc pos)) \newline))
                              (+ pos 2)
                              (inc pos))
                            :else nil))
@@ -1115,7 +1099,7 @@
                white-run (fn [pos]
                            (loop [i (long pos)]
                              (if (and (< i end)
-                                      (let [ch (nth input i)]
+                                      (let [ch (char-at input i)]
                                         (or (= ch \space) (= ch \tab))))
                                (recur (inc i))
                                i)))]
@@ -1125,7 +1109,7 @@
                  (let [c (long c)
                        sp (loop [i c]
                             (if (and (< i (min end (+ c n)))
-                                     (= (nth input i) \space))
+                                     (= (char-at input i) \space))
                               (recur (inc i))
                               (- i c)))]
                    (when (= sp n)
@@ -1135,7 +1119,7 @@
                  (cond
                    (> w pos0) (do (vreset! (:pos p) w) true)
                    (or (zero? pos0)
-                       (= (nth input (dec pos0)) \newline)) true
+                       (= (char-at input (dec pos0)) \newline)) true
                    :else false)))))
        "sep-lines"))))
 
@@ -1203,9 +1187,7 @@
                    (when-not (the-end p)
                      (let [input @(:input p)
                            pos @(:pos p)
-                           cp #?(:clj (Character/codePointAt ^String input pos)
-                                 :glj (int (nth input pos))
-                                 :lg (int (nth input pos)))]
+                           cp (cp-at input pos)]
                        (when (and (>= cp lo) (<= cp hi))
                          (vswap! (:pos p) + #?(:clj (Character/charCount cp)
                                                 :glj 1
@@ -1243,7 +1225,7 @@
                      (>= pos end)
                      (and doc
                           (or (zero? pos)
-                              (= (nth input (dec pos)) \newline))
+                              (= (char-at input (dec pos)) \newline))
                           #?(:clj (doc-end-marker? input pos)
                              :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
                                            (subs input pos))
@@ -1252,9 +1234,7 @@
                (do (vreset! (:pos p) pos)
                    (or (>= cnt min)
                        (do (vreset! (:pos p) pos0) false)))
-               (let [cp #?(:clj (Character/codePointAt input pos)
-                           :glj (int (nth input pos))
-                           :lg (int (nth input pos)))
+               (let [cp (cp-at input pos)
                      w (loop [i 0]
                          (if (< i n)
                            (if (< cp (nth ranges i))
@@ -1267,7 +1247,7 @@
                    (do (vreset! (:pos p) pos)
                        (or (>= cnt min)
                            (do (vreset! (:pos p) pos0) false)))
-                   (recur (+ pos w) (inc cnt))))))))
+                   (recur (+ pos (long w)) (inc cnt))))))))
        trace)))))
 
 ;; Fused character-class matcher. ranges is a flat, sorted,
@@ -1287,9 +1267,7 @@
          (when-not (the-end p)
            (let [input @(:input p)
                  pos @(:pos p)
-                 cp #?(:clj (Character/codePointAt ^String input pos)
-                       :glj (int (nth input pos))
-                       :lg (int (nth input pos)))]
+                 cp (cp-at input pos)]
              (loop [i 0]
                (when (< i n)
                  (if (< cp (nth ranges i))
@@ -1613,8 +1591,8 @@
   (loop [i (long pos)]
     (if (and (< i len)
              (= #?(:clj (.charAt input i)
-                   :glj (nth input i)
-                   :lg (nth input i))
+                   :glj (char-at input i)
+                   :lg (char-at input i))
                 \space))
       (recur (inc i))
       i)))
@@ -1632,8 +1610,8 @@
                :lg (count input))
         in-seq (and (> pos 0)
                     (let [c #?(:clj (.charAt input (dec pos))
-                               :glj (nth input (dec pos))
-                               :lg (nth input (dec pos)))]
+                               :glj (char-at input (dec pos))
+                               :lg (char-at input (dec pos)))]
                       (or (= c \-) (= c \?) (= c \:))))
         [pre-len m-raw]
         (loop [line-start pos]
@@ -1642,22 +1620,22 @@
                 nl (cond
                      (and (< sp-end len)
                           (= #?(:clj (.charAt input sp-end)
-                                :glj (nth input sp-end)
-                                :lg (nth input sp-end))
+                                :glj (char-at input sp-end)
+                                :lg (char-at input sp-end))
                              \newline))
                      sp-end
 
                      (and (< sp-end len)
                           (= #?(:clj (.charAt input sp-end)
-                                :glj (nth input sp-end)
-                                :lg (nth input sp-end))
+                                :glj (char-at input sp-end)
+                                :lg (char-at input sp-end))
                              \#))
                      (let [j (loop [j sp-end]
                                (if (and (< j len)
                                         (not=
                                          #?(:clj (.charAt input j)
-                                            :glj (nth input j)
-                                            :lg (nth input j))
+                                            :glj (char-at input j)
+                                            :lg (char-at input j))
                                          \newline))
                                  (recur (inc j))
                                  j))]
@@ -1691,19 +1669,19 @@
                     (cond
                       (>= i len) nil
                       (= #?(:clj (.charAt input i)
-                            :glj (nth input i)
-                            :lg (nth input i))
+                            :glj (char-at input i)
+                            :lg (char-at input i))
                          \newline) i
                       :else (recur (inc i))))
          [max-empty g2-len g3?]
          (if first-nl
            (loop [line-start (inc (long first-nl))
                   max-len 0]
-             (let [sp-end (scan-spaces input line-start len)]
+             (let [sp-end (long (scan-spaces input line-start len))]
                (if (and (< sp-end len)
                         (= #?(:clj (.charAt input sp-end)
-                              :glj (nth input sp-end)
-                              :lg (nth input sp-end))
+                              :glj (char-at input sp-end)
+                              :lg (char-at input sp-end))
                            \newline))
                  (recur (inc sp-end) (max max-len (- sp-end line-start)))
                  [max-len (- sp-end line-start) (< sp-end len)])))
