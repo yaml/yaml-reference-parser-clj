@@ -4,7 +4,7 @@
             [yaml-parser.prelude :refer :all]))
 
 ;; Forward declarations
-(declare auto-detect auto-detect-indent trace-start trace-flush)
+(declare auto-detect auto-detect-indent trace-start trace-flush call invoke)
 
 #?(:clj (set! *warn-on-reflection* true))
 
@@ -128,21 +128,7 @@
     (when (>= (count state) 2)
       (nth state (- (count state) 2)))))
 
-;; Set of anchor rule names that have receiver callbacks.
-;; Frames of rules outside this set carry a nil dispatch node, so
-;; receive exits with a single map lookup for the ~85% of calls
-;; where no callback can match.
-(def ^:private callback-rules
-  #{"l_yaml_stream" "ns_yaml_version" "c_tag_handle" "ns_tag_prefix"
-    "c_directives_end" "c_document_end" "c_flow_mapping" "c_flow_sequence"
-    "l_block_mapping" "l_block_sequence" "ns_l_compact_mapping"
-    "ns_l_compact_sequence" "ns_flow_pair" "ns_l_block_map_implicit_entry"
-    "c_l_block_map_explicit_entry" "c_ns_flow_map_empty_key_entry"
-    "ns_plain" "c_single_quoted" "c_double_quoted" "l_empty"
-    "l_nb_literal_text" "c_l_literal" "ns_char" "s_white"
-    "s_nb_folded_text" "s_nb_spaced_text" "c_l_folded" "e_scalar"
-    "s_l_block_collection" "c_ns_anchor_property" "c_ns_tag_property"
-    "c_ns_alias_node"})
+;; (callback-rules is defined in prelude.cljc, folded into the rule flags.)
 
 ;; Frame-shape-sensitive subtrees. set* writes :m/:t into ancestor
 ;; frames positionally and stops at the s_l_block_scalar frame; p/match
@@ -209,9 +195,10 @@
           #{}
           (keys callbacks)))
 
-(defn- frame-node [parser parent-node name anchor?]
-  (if anchor?
-    (get @(:cb-roots parser) name)
+(defn- frame-node [parser parent-node name ^long flags]
+  (if (pos? (bit-and flags FLAG-ANCHOR))
+    (when (pos? (bit-and flags FLAG-CBROOT))
+      (get @(:cb-roots parser) name))
     (when parent-node
       (let [kids (:kids parent-node)
             k (get @kids name ::miss)]
@@ -238,7 +225,9 @@
   ([parser name]
    (let [curr (state-curr parser)
          flags (rule-flags name)]
-     (state-push parser name (:node curr) flags)))
+     (state-push parser name
+                 (frame-node parser (:node curr) name flags)
+                 flags)))
   ([parser name node flags]
    (let [curr (state-curr parser)
          flags (long flags)]
@@ -369,7 +358,7 @@
   called for their value, anything else is passed through."
   [parser a]
   (if (or (vector? a) (fn? a))
-    (call parser a "any")
+    (invoke parser a "any")
     a))
 
 (defn- check-type! [trace type value]
@@ -404,8 +393,7 @@
                          (str func))
                flags (long (or (:flags fmeta) (rule-flags trace)))
                curr (state-curr parser)
-               node (frame-node parser (:node curr) trace
-                                (pos? (bit-and flags FLAG-ANCHOR)))
+               node (frame-node parser (:node curr) trace flags)
                ;; Frameless additionally requires the parent node to be
                ;; non-extensible: a skipped frame's descendants resolve
                ;; their chains against the nearest real ancestor, so
@@ -426,7 +414,22 @@
                ;; Rule vectors carry the arguments after the function;
                ;; the common arities are applied directly so no
                ;; argument vector is built per call.
-               nargs (long (if fvec (count fvec) 1))]
+               nargs (long (if fvec (count fvec) 1))
+               gate (:gate fmeta)]
+           (if (and gate
+                    (not (gate parser))
+                    ;; A failed gate skips the frame and the memo probe
+                    ;; only when the rule itself has no try/not
+                    ;; callbacks to fire; otherwise the body gate fails
+                    ;; inside the frame exactly as before.
+                    (let [cbs (:cbs node)]
+                      (and (nil? (:try cbs)) (nil? (:not cbs)))))
+             (do
+               (when COUNT
+                 (count! trace)
+                 (count! :path/gated))
+               false)
+             (do
            (when COUNT
              (count! trace)
              (count! (case fast
@@ -462,7 +465,7 @@
              ;; :t via inheritance; pos via volatiles) is unaffected
              ;; by the missing frame.
              :frameless
-             (let [value (loop [v (case nargs
+             (let [value (let [v (case nargs
                                     1 (func parser)
                                     2 (func parser
                                             (call-arg parser (nth fvec 1)))
@@ -473,7 +476,7 @@
                                            (mapv #(call-arg parser %)
                                                  (subvec fvec 1))))]
                            (if (or (fn? v) (vector? v))
-                             (recur (call parser v))
+                             (invoke parser v)
                              v))]
                (check-type! trace type value)
                value)
@@ -519,13 +522,13 @@
                        (let [depth (when memo? (count @(:cache receiver)))
                              base (when memo? (memo-frame-len receiver top?))
                              _ (receive parser node :try pos)
-                             value (loop [v (case nargs
+                             value (let [v (case nargs
                                               1 (func parser)
                                               2 (func parser a1)
                                               3 (func parser a1 a2)
                                               (apply func parser a1 a2 more))]
                                      (if (or (fn? v) (vector? v))
-                                       (recur (call parser v))
+                                       (invoke parser v)
                                        v))]
                          (check-type! trace type value)
 
@@ -550,7 +553,52 @@
                          value))]
 
                  (state-pop parser)
-                 value)))))))));; Special functions - internal versions
+                 value)))))))))))
+
+;; Node-to-node invocation. When the current frame's dispatch node is
+;; not extensible and the frame is not :full, call would take the leaf
+;; or frameless path for any rule that is neither framed nor a callback
+;; anchor, and that path does nothing observable but apply the function
+;; (the frame it skips is dead bookkeeping, see call). So apply it here
+;; directly and skip the call prologue. Everything else (framed rules,
+;; callback anchors, live dispatch nodes, :full subtrees, plain values)
+;; goes through call as before.
+(defn invoke
+  ([parser f] (invoke parser f "boolean"))
+  ([parser f type]
+  (let [fvec (when (vector? f) f)
+        func (if fvec (nth fvec 0) f)
+        fmeta #?(:clj (when (fn? func) (meta func))
+                 :glj nil
+                 :lg (when (fn? func) (meta func)))
+        flags (:flags fmeta)]
+    (if (and FAST
+             flags
+             (zero? (bit-and (long flags) FLAG-VIA-CALL))
+             (let [curr (state-curr parser)]
+               (and (not (:ext (:node curr))) (not (:full curr)))))
+      (do
+        (when COUNT
+          (count! (:trace fmeta))
+          (count! :path/direct))
+        (let [gate (:gate fmeta)]
+          (if (and gate (not (gate parser)))
+            false
+            (let [v (if fvec
+                      (case (count fvec)
+                        2 (func parser (call-arg parser (nth fvec 1)))
+                        3 (func parser
+                                (call-arg parser (nth fvec 1))
+                                (call-arg parser (nth fvec 2)))
+                        (apply func parser
+                               (mapv #(call-arg parser %) (subvec fvec 1))))
+                      (func parser))]
+              (if (or (fn? v) (vector? v))
+                (invoke parser v type)
+                v)))))
+      (call parser f type)))))
+
+;; Special functions - internal versions
 (defn start-of-line* [parser]
   (let [pos @(:pos parser)
         input @(:input parser)]
@@ -731,6 +779,15 @@
   #?(:clj (vary-meta f assoc :leaf true)
      :glj f
      :lg (vary-meta f assoc :leaf true)))
+
+;; Mark a rule with a lookahead gate predicate (see GATE-FIRST and
+;; friends in util/generate-yaml-grammar). call and invoke run it
+;; before doing any per-call work; the generated body keeps its own
+;; copy of the gate for the targets without function metadata.
+(defn gate* [f pred]
+  #?(:clj (vary-meta f assoc :gate pred)
+     :glj f
+     :lg (vary-meta f assoc :gate pred)))
 
 ;; Fused nb-ns-plain-in-line(c) scanner: ( s-white* ns-plain-char(c) )*
 ;; as one leaf matcher. safe is the context's ns-plain-safe class,
@@ -1322,7 +1379,7 @@
               (let [f (nth fv i)]
                 (when-not f
                   (FAIL "*** Missing function in all group:" funcs))
-                (if (call p f)
+                (if (invoke p f)
                   (recur (inc i))
                   (do
                     (vreset! (:pos p) pos)
@@ -1337,7 +1394,7 @@
       (fn any-fn [p]
         (loop [i 0]
           (if (< i n)
-            (if (call p (nth fv i))
+            (if (invoke p (nth fv i))
               true
               (recur (inc i)))
             false)))
@@ -1346,7 +1403,7 @@
 (defn may [parser func]
   (name* "may"
     (fn may-fn [p]
-      (call p func)
+      (invoke p func)
       true)
     "may"))
 
@@ -1365,7 +1422,7 @@
                   (do
                     (vreset! (:pos p) pos-start)
                     false))
-                (if-not (call p func)
+                (if-not (invoke p func)
                   (if (and (>= count min) (or (nil? max) (<= count max)))
                     true
                     (do
@@ -1395,7 +1452,7 @@
                   (do
                     (vreset! (:pos p) pos-start)
                     false))
-                (if-not (call p func)
+                (if-not (invoke p func)
                   (if (and (>= count min) (or (nil? max) (<= count max)))
                     true
                     (do
@@ -1417,12 +1474,12 @@
       (fn but-fn [p]
         (when-not (the-end p)
           (let [pos1 @(:pos p)]
-            (when (call p (nth fv 0))
+            (when (invoke p (nth fv 0))
               (let [pos2 @(:pos p)]
                 (vreset! (:pos p) pos1)
                 (loop [i 1]
                   (if (< i n)
-                    (if (call p (nth fv i))
+                    (if (invoke p (nth fv i))
                       (do
                         (vreset! (:pos p) pos1)
                         false)
@@ -1439,7 +1496,7 @@
         (let [pos @(:pos p)]
           (when (= type "<=")
             (vswap! (:pos p) dec))
-          (let [ok (call p expr)]
+          (let [ok (invoke p expr)]
             (vreset! (:pos p) pos)
             (if (= type "!")
               (not ok)
@@ -1453,7 +1510,7 @@
         (let [rule (get map var)]
           (when-not rule
             (FAIL (str "Can't find '" var "' in:") map))
-          (call p rule)))
+          (invoke p rule)))
       trace)))
 
 ;; Construction-time case*: inside a cached rule body the dispatch key
@@ -1578,7 +1635,7 @@
       (let [test-val (if (instance? Boolean test) test (call p test "boolean"))]
         (if test-val
           (do
-            (call p do-if-true)
+            (invoke p do-if-true)
             true)
           false)))
     "if"))

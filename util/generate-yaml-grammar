@@ -112,9 +112,13 @@ FUSE-BARRIER =: \{'ns-char' 's-white'}
 # Lookahead gates. Rules whose every alternative starts with a known
 # small character set (FIRST set, hand-verified against the spec
 # productions: every c-ns-tag-property alternative starts with '!',
-# c-ns-anchor-property with '&', c-ns-alias-node with '*'). Their
-# generated bodies check the next codepoint via p/ahead? and fail
-# without executing the combinator subtree when it cannot match.
+# c-ns-anchor-property with '&', c-ns-alias-node with '*',
+# c-flow-json-content with one of [ { ' ", and c-s-implicit-json-key
+# with those or a property indicator ! &). Their generated bodies
+# check the next codepoint via p/ahead? and fail without executing
+# the combinator subtree when it cannot match; the same predicate is
+# attached with p/gate* so the engine can fail the call before it
+# pushes a frame or probes the memo table.
 # Sound because these rules and everything inside their subtrees have
 # only got__ receiver callbacks, which fire on success only, and the
 # gate never blocks a codepoint that could start a match. Values are
@@ -125,7 +129,10 @@ GATE-FIRST =:
     'c-ns-alias-node' '[0x2A 0x2A]'
     'c-ns-properties' '[0x21 0x21 0x26 0x26]'
     'c-l-block-map-explicit-entry' '[0x3F 0x3F]'
-    'c-l-block-seq-entry' '[0x2D 0x2D]'}
+    'c-l-block-seq-entry' '[0x2D 0x2D]'
+    'c-flow-json-content' '[0x22 0x22 0x27 0x27 0x5B 0x5B 0x7B 0x7B]'
+    'c-s-implicit-json-key'
+    '[0x21 0x21 0x22 0x22 0x26 0x26 0x27 0x27 0x5B 0x5B 0x7B 0x7B]'}
 
 # Rules whose FIRST set sits behind a separation: gated with
 # p/ahead-skip?, which skips blanks and comment lines before the
@@ -379,13 +386,15 @@ defn gen-rule(spec nums comments classes name):
           (let [body (delay
                        (let [parser nil]
           $rule-body))]
-            (name* "$rule-name-str"
-              (fn ${rule-name-str}-fn [parser]
-                (when DEBUG (debug-rule "$rule-name-str"))
-                (if $gate
-                  @body
-                  false))
-              nil)))
+            (p/gate*
+             (name* "$rule-name-str"
+               (fn ${rule-name-str}-fn [parser]
+                 (when DEBUG (debug-rule "$rule-name-str"))
+                 (if $gate
+                   @body
+                   false))
+               nil)
+             (fn [parser] $gate))))
     cacheable && (args.# == 0):
       # No runtime args and a pure-constructor body: build the
       # combinator tree once on first use (delay defers evaluation
@@ -407,17 +416,19 @@ defn gen-rule(spec nums comments classes name):
       str: |+
         ${comment}(def $rule-name-str
           (let [cache (volatile! {})]
-            (name* "$rule-name-str"
-              (fn ${rule-name-str}-fn $rule-args
-                (when DEBUG (debug-rule "$rule-name-str"$debug-args))
-                (if $gate
-                  (or (get @cache [$(args:joins)])
-                      (let [body
+            (p/gate*
+             (name* "$rule-name-str"
+               (fn ${rule-name-str}-fn $rule-args
+                 (when DEBUG (debug-rule "$rule-name-str"$debug-args))
+                 (if $gate
+                   (or (get @cache [$(args:joins)])
+                       (let [body
         $rule-body]
-                        (vswap! cache assoc [$(args:joins)] body)
-                        body))
-                  false))
-              nil)))
+                         (vswap! cache assoc [$(args:joins)] body)
+                         body))
+                   false))
+               nil)
+             (fn [parser] $gate))))
     cacheable:
       # Runtime args are embedded in the tree, so cache one tree per
       # distinct argument vector (n is a small int or nil, c one of a

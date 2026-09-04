@@ -75,6 +75,22 @@
     ;; than the memo gate.)
     "s_l_flow_in_block"})
 
+;; Set of anchor rule names that have receiver callbacks.
+;; Frames of rules outside this set carry a nil dispatch node, so
+;; receive exits with a single map lookup for the ~85% of calls
+;; where no callback can match.
+(def callback-rules
+  #{"l_yaml_stream" "ns_yaml_version" "c_tag_handle" "ns_tag_prefix"
+    "c_directives_end" "c_document_end" "c_flow_mapping" "c_flow_sequence"
+    "l_block_mapping" "l_block_sequence" "ns_l_compact_mapping"
+    "ns_l_compact_sequence" "ns_flow_pair" "ns_l_block_map_implicit_entry"
+    "c_l_block_map_explicit_entry" "c_ns_flow_map_empty_key_entry"
+    "ns_plain" "c_single_quoted" "c_double_quoted" "l_empty"
+    "l_nb_literal_text" "c_l_literal" "ns_char" "s_white"
+    "s_nb_folded_text" "s_nb_spaced_text" "c_l_folded" "e_scalar"
+    "s_l_block_collection" "c_ns_anchor_property" "c_ns_tag_property"
+    "c_ns_alias_node"})
+
 ;; Memo rule index, packed into the memo key by the parser.
 (def memo-rule-ids (zipmap (sort memo-rules) (range)))
 
@@ -115,6 +131,10 @@
 (def ^:const FLAG-FULL-ROOT 8)  ; in full-frame-roots
 (def ^:const FLAG-FULL-CLEAR 16) ; in full-frame-clears
 (def ^:const FLAG-DOC 32)       ; l_bare_document: frame carries :doc
+(def ^:const FLAG-CBROOT 64)    ; in callback-rules: has a dispatch node
+
+;; Rules that always go through call (see invoke in parser.cljc).
+(def ^:const FLAG-VIA-CALL (bit-or FLAG-FRAMED FLAG-CBROOT))
 
 (defn rule-flags
   "Bitmask of the classification flags for a rule trace name."
@@ -125,7 +145,8 @@
     (contains? frame-required-rules trace) (bit-or FLAG-FRAMED)
     (contains? full-frame-roots trace) (bit-or FLAG-FULL-ROOT)
     (contains? full-frame-clears trace) (bit-or FLAG-FULL-CLEAR)
-    (= trace "l_bare_document") (bit-or FLAG-DOC)))
+    (= trace "l_bare_document") (bit-or FLAG-DOC)
+    (contains? callback-rules trace) (bit-or FLAG-CBROOT)))
 
 ;; Sentinel keyword used to retrieve the name from a name*-wrapped function.
 ;; Only needed for Gloat (JVM uses metadata instead).
