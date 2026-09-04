@@ -54,29 +54,6 @@
      :glj false
      :lg (and (not TRACE) (nil? (env "YAML_PARSER_NO_GATE")))))
 
-;; Rules safe for memoization: flow-context productions whose results
-;; depend only on (pos, args, doc flag, receiver-cache depth) plus the
-;; receiver volatiles snapshotted in memo-vol-keys. Their subtrees never
-;; call set*/auto-detect or read state :m/:t (block-only machinery).
-;; Must track rule names in the generated grammar (like callback-rules).
-(def ^:private memo-rules
-  #{"c_flow_sequence" "ns_s_flow_seq_entries" "ns_flow_seq_entry"
-    "c_flow_mapping" "ns_s_flow_map_entries" "ns_flow_map_entry"
-    "ns_flow_map_explicit_entry" "ns_flow_map_implicit_entry"
-    "ns_flow_map_yaml_key_entry" "c_ns_flow_map_empty_key_entry"
-    "c_ns_flow_map_json_key_entry" "c_ns_flow_map_separate_value"
-    "c_ns_flow_map_adjacent_value"
-    "ns_flow_pair" "ns_flow_pair_entry" "ns_flow_pair_yaml_key_entry"
-    "c_ns_flow_pair_json_key_entry"
-    "ns_s_implicit_yaml_key" "c_s_implicit_json_key"
-    "ns_flow_node" "c_flow_json_node" "ns_flow_yaml_node"
-    "ns_flow_content" "c_flow_json_content" "ns_flow_yaml_content"
-    "ns_plain" "c_single_quoted" "c_double_quoted"
-    ;; (s_l_comments and s_separate_lines left out: fused into
-    ;; p/comments-scan and p/sep-lines, one leaf call each, cheaper
-    ;; than the memo gate.)
-    "s_l_flow_in_block"})
-
 ;; Parse state frame. :node is the frame's precomputed receiver
 ;; dispatch node (see build-cb-roots/frame-node); :full marks subtrees
 ;; whose exact frame-stack shape is load-bearing (set* ancestor walks,
@@ -110,14 +87,24 @@
 (def default-state
   (->StateFrame nil nil false 0 0 nil nil nil false))
 
-;; Parser state - uses volatiles for mutable state
+;; Packrat memo table (see memo-key below).
+(defn- new-memo []
+  #?(:clj (java.util.HashMap.) :glj {} :lg {}))
+
+#?(:clj
+   (defrecord Parser [receiver input pos end state memo
+                      cb-roots cb-roots-all cb-roots-base cb-chains
+                      trace-num trace-line trace-on trace-off trace-info]))
+
+;; Parser state - uses volatiles for mutable state. On :clj the holder
+;; is a record so the per-call field reads are direct.
 (defn make-parser [receiver]
-  (let [parser {:receiver (volatile! receiver)
+  (let [fields {:receiver (volatile! receiver)
                 :input (volatile! "")
                 :pos (volatile! 0)
                 :end (volatile! 0)
                 :state (volatile! [])
-                :memo (volatile! {})
+                :memo (volatile! (new-memo))
                 :cb-roots (volatile! {})
                 :cb-roots-all (volatile! {})
                 :cb-roots-base (volatile! {})
@@ -126,17 +113,15 @@
                 :trace-line (volatile! 0)
                 :trace-on (volatile! true)
                 :trace-off (volatile! 0)
-                :trace-info (volatile! ["" "" "" 0])}]
+                :trace-info (volatile! ["" "" "" 0])}
+        parser #?(:clj (map->Parser fields) :glj fields :lg fields)]
     ;; Link parser to receiver (stores parser directly in the receiver copy, not as atom)
     (vswap! (:receiver parser) assoc :parser parser)
     parser))
 
 ;; State management
 (defn state-curr [parser]
-  (let [state @(:state parser)]
-    (if (empty? state)
-      default-state
-      (peek state))))
+  (or (peek @(:state parser)) default-state))
 
 (defn state-prev [parser]
   (let [state @(:state parser)]
@@ -167,13 +152,11 @@
 ;; Entering this rule sets :full on the frame (inherited like :doc),
 ;; which keeps every descendant on the slow path so the stack shape
 ;; those readers see is unchanged.
-(def ^:private full-frame-roots
-  #{"s_l_block_scalar"})
+;; (full-frame-roots is defined in prelude.cljc, folded into the rule flags.)
 
 ;; Block scalar CONTENT has no set*/match readers (they all live in the
 ;; header, fully parsed before content starts), so clear :full there.
-(def ^:private full-frame-clears
-  #{"l_literal_content" "l_folded_content"})
+;; (full-frame-clears is defined in prelude.cljc, folded into the rule flags.)
 
 ;; Rules that must always get a real state frame even when their
 ;; dispatch node is nil: memoized rules need the slow path's memo
@@ -183,11 +166,7 @@
 ;; path, and when a scalar-mode rule's node is pruned (see
 ;; scalar-mode-rules in receiver.cljc) its frame is intentionally
 ;; skippable.
-(def ^:private frame-required-rules
-  (-> memo-rules
-      (into full-frame-roots)
-      (into full-frame-clears)
-      (conj "l_bare_document")))
+;; (frame-required-rules is defined in prelude.cljc, folded into the rule flags.)
 
 ;; Receiver callback routing. Dispatch is resolved once per state
 ;; frame at push time: a frame whose rule name contains "_" is an
@@ -230,8 +209,8 @@
           #{}
           (keys callbacks)))
 
-(defn- frame-node [parser parent-node name]
-  (if (str/includes? name "_")
+(defn- frame-node [parser parent-node name anchor?]
+  (if anchor?
     (get @(:cb-roots parser) name)
     (when parent-node
       (let [kids (:kids parent-node)
@@ -257,23 +236,26 @@
 
 (defn state-push
   ([parser name]
-   (let [curr (state-curr parser)]
-     (state-push parser name false
-                 (frame-node parser (:node curr) name))))
-  ([parser name doc node]
-   (let [curr (state-curr parser)]
+   (let [curr (state-curr parser)
+         flags (rule-flags name)]
+     (state-push parser name (:node curr) flags)))
+  ([parser name node flags]
+   (let [curr (state-curr parser)
+         flags (long flags)]
      (vswap! (:state parser) conj
              (->StateFrame name
                            node
-                           (if doc true (:doc curr))
+                           (if (pos? (bit-and flags FLAG-DOC))
+                             true
+                             (:doc curr))
                            (inc (:lvl curr))
                            @(:pos parser)
                            nil
                            (:m curr)
                            (:t curr)
                            (cond
-                             (contains? full-frame-clears name) false
-                             (contains? full-frame-roots name) true
+                             (pos? (bit-and flags FLAG-FULL-CLEAR)) false
+                             (pos? (bit-and flags FLAG-FULL-ROOT)) true
                              :else (:full curr)))))))
 
 (defn state-pop [parser]
@@ -289,8 +271,8 @@
                               :end @(:pos parser))))
                parents))))
 
-(defn receive [parser func type pos]
-  (when-let [receiver-fn (get (:cbs (:node (state-curr parser))) type)]
+(defn receive [parser node type pos]
+  (when-let [receiver-fn (get (:cbs node) type)]
     (let [curr-pos @(:pos parser)
           input @(:input parser)
           text (if (<= pos curr-pos)
@@ -314,11 +296,49 @@
    :document-start :document-end :in-scalar :first])
 
 (defn- memo-vols [receiver]
-  (mapv #(deref (get receiver %)) memo-vol-keys))
+  [@(:anchor receiver) @(:tag receiver)
+   @(:tag-map receiver) @(:tag-handle receiver)
+   @(:document-start receiver) @(:document-end receiver)
+   @(:in-scalar receiver) @(:first receiver)])
 
 (defn- memo-restore-vols! [receiver vols]
   (dorun (map (fn [k v] (vreset! (get receiver k) v))
               memo-vol-keys vols)))
+
+;; Memo keys are one packed long: pos (28 bits), memo rule id (5),
+;; the two rule arguments (13 each; an indent n offset by 2, or a
+;; context string id), then the top? and doc? bits. A call whose
+;; arguments do not fit is simply not memoized. On :clj the table is
+;; a mutable java.util.HashMap so a miss costs one hash probe.
+(def ^:private context-ids
+  {"block-in" 1 "block-out" 2 "block-key" 3
+   "flow-in" 4 "flow-out" 5 "flow-key" 6})
+
+(defn- memo-arg-code
+  "Pack one memo rule argument into 13 bits, or -1 if it does not fit."
+  ^long [a]
+  (cond
+    (nil? a) 0
+    (number? a) (let [v (+ (long a) 2)]
+                  (if (< 0 v 8192) v -1))
+    :else (long (get context-ids a -1))))
+
+(defn- memo-key
+  ^long [^long pos ^long id ^long c1 ^long c2]
+  (bit-or pos
+          (bit-shift-left id 28)
+          (bit-shift-left c1 33)
+          (bit-shift-left c2 46)))
+
+(defn- memo-get [parser key]
+  #?(:clj (.get ^java.util.HashMap @(:memo parser) key)
+     :glj (get @(:memo parser) key)
+     :lg (get @(:memo parser) key)))
+
+(defn- memo-put! [parser key entry]
+  #?(:clj (.put ^java.util.HashMap @(:memo parser) key entry)
+     :glj (vswap! (:memo parser) assoc key entry)
+     :lg (vswap! (:memo parser) assoc key entry)))
 
 (defn- memo-frame-len [receiver top?]
   (if top?
@@ -344,6 +364,24 @@
 ;; Forward declarations for grammar functions
 (declare call)
 
+(defn- call-arg
+  "Evaluate one rule argument: nested rule calls and rule vectors are
+  called for their value, anything else is passed through."
+  [parser a]
+  (if (or (vector? a) (fn? a))
+    (call parser a "any")
+    a))
+
+(defn- check-type! [trace type value]
+  (when (and (not= type "any")
+             (if (= type "boolean")
+               (not (or (nil? value)
+                        (true? value)
+                        (false? value)))
+               (not= (typeof* value) type)))
+    (FAIL (str "Calling '" trace "' returned '" (typeof* value)
+               "' instead of '" type "'"))))
+
 ;; The central call mechanism
 (defn call
   ([parser func] (call parser func "boolean"))
@@ -361,11 +399,13 @@
 
          (let [fmeta #?(:clj (meta func) :glj nil :lg (meta func))
                trace (or #?(:clj (:trace fmeta)
-                            :glj (func-name func)
-                            :lg (:trace fmeta))
+                           :glj (func-name func)
+                           :lg (:trace fmeta))
                          (str func))
+               flags (long (or (:flags fmeta) (rule-flags trace)))
                curr (state-curr parser)
-               node (frame-node parser (:node curr) trace)
+               node (frame-node parser (:node curr) trace
+                                (pos? (bit-and flags FLAG-ANCHOR)))
                ;; Frameless additionally requires the parent node to be
                ;; non-extensible: a skipped frame's descendants resolve
                ;; their chains against the nearest real ancestor, so
@@ -380,9 +420,13 @@
                         (:leaf fmeta) :leaf
                         (and (not (:ext (:node curr)))
                              (not (:full curr))
-                             (not (contains? frame-required-rules trace)))
+                             (zero? (bit-and flags FLAG-FRAMED)))
                         :frameless
-                        :else nil))]
+                        :else nil))
+               ;; Rule vectors carry the arguments after the function;
+               ;; the common arities are applied directly so no
+               ;; argument vector is built per call.
+               nargs (long (if fvec (count fvec) 1))]
            (when COUNT
              (count! trace)
              (count! (case fast
@@ -392,21 +436,24 @@
            (case fast
              ;; Leaf fast path: chr/rng/chars matchers make no nested
              ;; calls and no callback can fire here, so skip the frame,
-             ;; receive dispatch and memo gate. The parent frame still
-             ;; gets the :beg/:end update state-pop would have written;
-             ;; the p/match sites depend on it (safe even under :full).
+             ;; receive dispatch and memo gate. Inside :full subtrees
+             ;; the parent frame still gets the :beg/:end update
+             ;; state-pop would have written, because the p/match scan
+             ;; there depends on it; nothing reads them elsewhere.
              :leaf
-             (let [pos0 @(:pos parser)
-                   value (func parser)]
-               (vswap! (:state parser)
-                       (fn [s]
-                         (let [i (dec (count s))]
-                           (if (neg? i)
-                             s
-                             (assoc s i (assoc (nth s i)
-                                               :beg pos0
-                                               :end @(:pos parser)))))))
-               value)
+             (if (:full curr)
+               (let [pos0 @(:pos parser)
+                     value (func parser)]
+                 (vswap! (:state parser)
+                         (fn [s]
+                           (let [i (dec (count s))]
+                             (if (neg? i)
+                               s
+                               (assoc s i (assoc (nth s i)
+                                                 :beg pos0
+                                                 :end @(:pos parser)))))))
+                 value)
+               (func parser))
 
              ;; Frameless fast path: combinators and plain rules where
              ;; no callback can fire, outside frame-shape-sensitive
@@ -415,113 +462,95 @@
              ;; :t via inheritance; pos via volatiles) is unaffected
              ;; by the missing frame.
              :frameless
-             (let [args (when (and fvec (> (count fvec) 1))
-                          (mapv (fn [a]
-                                  (cond
-                                    (vector? a) (call parser a "any")
-                                    (fn? a) (call parser a "any")
-                                    :else a))
-                                (subvec fvec 1)))
-                   value (loop [v (if (nil? args)
-                                    (func parser)
-                                    (case (count args)
-                                      1 (func parser (nth args 0))
-                                      2 (func parser (nth args 0)
-                                              (nth args 1))
-                                      (apply func parser args)))]
+             (let [value (loop [v (case nargs
+                                    1 (func parser)
+                                    2 (func parser
+                                            (call-arg parser (nth fvec 1)))
+                                    3 (func parser
+                                            (call-arg parser (nth fvec 1))
+                                            (call-arg parser (nth fvec 2)))
+                                    (apply func parser
+                                           (mapv #(call-arg parser %)
+                                                 (subvec fvec 1))))]
                            (if (or (fn? v) (vector? v))
                              (recur (call parser v))
                              v))]
-               (when (and (not= type "any")
-                          (if (= type "boolean")
-                            (not (or (nil? value)
-                                     (true? value)
-                                     (false? value)))
-                            (not= (typeof* value) type)))
-                 (FAIL (str "Calling '" trace "' returned '" (typeof* value) "' instead of '" type "'")))
+               (check-type! trace type value)
                value)
 
              ;; Slow path: full frame, receive dispatch, memoization
              (do
-               (state-push parser trace (= trace "l_bare_document") node)
+               (state-push parser trace node flags)
 
-           ;; Evaluate arguments (skip mapv when no args)
-           (let [args (when (and fvec (> (count fvec) 1))
-                        (mapv (fn [a]
-                                (cond
-                                  (vector? a) (call parser a "any")
-                                  (fn? a) (call parser a "any")
-                                  :else a))
-                              (subvec fvec 1)))
-                 pos @(:pos parser)
-                 receiver (when MEMO @(:receiver parser))
-                 memo? (and MEMO
-                            (= type "boolean")
-                            (contains? memo-rules trace)
-                            (nil? (some-> (:callback receiver) deref)))
-                 top? (when memo? (empty? @(:cache receiver)))
-                 memo-key (when memo?
-                            [trace pos args top?
-                             (boolean (:doc (state-curr parser)))])
-                 entry-vols (when memo? (memo-vols receiver))
-                 hit (when memo?
-                       (let [h (get @(:memo parser) memo-key)]
-                         (when (and h (= (:entry-vols h) entry-vols))
-                           h)))
-                 _ (when (and COUNT hit) (count! :path/memo-hit))
-                 value
-                 (if hit
-                   (memo-replay! parser receiver top? hit)
-                   (let [depth (when memo? (count @(:cache receiver)))
-                         base (when memo? (memo-frame-len receiver top?))
-                         _ (receive parser func :try pos)
+               (let [a1 (when (> nargs 1) (call-arg parser (nth fvec 1)))
+                     a2 (when (> nargs 2) (call-arg parser (nth fvec 2)))
+                     more (when (> nargs 3)
+                            (mapv #(call-arg parser %) (subvec fvec 3)))
+                     pos @(:pos parser)
+                     receiver (when MEMO @(:receiver parser))
+                     memo? (and MEMO
+                                (= type "boolean")
+                                (pos? (bit-and flags FLAG-MEMO))
+                                (nil? (some-> (:callback receiver) deref)))
+                     c1 (if memo? (memo-arg-code a1) 0)
+                     c2 (if memo? (memo-arg-code a2) 0)
+                     memo? (and memo? (< nargs 4) (>= c1 0) (>= c2 0)
+                                (< (long pos) 268435456))
+                     top? (when memo? (empty? @(:cache receiver)))
+                     key (when memo?
+                           (bit-or
+                            (memo-key pos
+                                      (or (:memo-id fmeta)
+                                          (get memo-rule-ids trace))
+                                      c1 c2)
+                            (if top? (bit-shift-left 1 59) 0)
+                            (if (:doc (state-curr parser))
+                              (bit-shift-left 1 60)
+                              0)))
+                     entry-vols (when memo? (memo-vols receiver))
+                     hit (when memo?
+                           (let [h (memo-get parser key)]
+                             (when (and h (= (:entry-vols h) entry-vols))
+                               h)))
+                     _ (when (and COUNT hit) (count! :path/memo-hit))
+                     value
+                     (if hit
+                       (memo-replay! parser receiver top? hit)
+                       (let [depth (when memo? (count @(:cache receiver)))
+                             base (when memo? (memo-frame-len receiver top?))
+                             _ (receive parser node :try pos)
+                             value (loop [v (case nargs
+                                              1 (func parser)
+                                              2 (func parser a1)
+                                              3 (func parser a1 a2)
+                                              (apply func parser a1 a2 more))]
+                                     (if (or (fn? v) (vector? v))
+                                       (recur (call parser v))
+                                       v))]
+                         (check-type! trace type value)
 
-                         ;; Call the function — bypass clojure.core/apply
-                         ;; for the common arities to avoid lang.Apply
-                         ;; []any allocation and reflection.
-                         value (loop [v (if (nil? args)
-                                          (func parser)
-                                          (case (count args)
-                                            1 (func parser (nth args 0))
-                                            2 (func parser (nth args 0)
-                                                    (nth args 1))
-                                            (apply func parser args)))]
-                                 (if (or (fn? v) (vector? v))
-                                   (recur (call parser v))
-                                   v))]
+                         ;; Handle result
+                         (when (= type "boolean")
+                           (if value
+                             (receive parser node :got pos)
+                             (receive parser node :not pos)))
 
-                     ;; Type checking - nil is treated as false for boolean type
-                     (when (and (not= type "any")
-                                (if (= type "boolean")
-                                  (not (or (nil? value)
-                                           (true? value)
-                                           (false? value)))
-                                  (not= (typeof* value) type)))
-                       (FAIL (str "Calling '" trace "' returned '" (typeof* value) "' instead of '" type "'")))
+                         ;; The cache-depth check guards against a rule
+                         ;; that leaves the receiver frame stack
+                         ;; unbalanced; such a result cannot be replayed
+                         ;; from its entry frame.
+                         (when (and memo?
+                                    (= depth (count @(:cache receiver))))
+                           (memo-put! parser key
+                                   {:value value
+                                    :end-pos @(:pos parser)
+                                    :events (memo-delta receiver top? base)
+                                    :entry-vols entry-vols
+                                    :exit-vols (memo-vols receiver)}))
+                         value))]
 
-                     ;; Handle result
-                     (if (not= type "boolean")
-                       nil
-                       (if value
-                         (receive parser func :got pos)
-                         (receive parser func :not pos)))
-
-                     ;; The cache-depth check guards against a rule that
-                     ;; leaves the receiver frame stack unbalanced; such
-                     ;; a result cannot be replayed from its entry frame.
-                     (when (and memo?
-                                (= depth (count @(:cache receiver))))
-                       (vswap! (:memo parser) assoc memo-key
-                               {:value value
-                                :end-pos @(:pos parser)
-                                :events (memo-delta receiver top? base)
-                                :entry-vols entry-vols
-                                :exit-vols (memo-vols receiver)}))
-                     value))]
-
-             (state-pop parser)
-             value)))))))))
-;; Special functions - internal versions
+                 (state-pop parser)
+                 value)))))))));; Special functions - internal versions
 (defn start-of-line* [parser]
   (let [pos @(:pos parser)
         input @(:input parser)]
@@ -1283,32 +1312,36 @@
 
 ;; Combinators
 (defn all [parser & funcs]
-  (name* "all"
-    (fn all-fn [p]
-      (let [pos @(:pos p)]
-        (loop [fs funcs]
-          (if (empty? fs)
-            true
-            (let [f (first fs)]
-              (when-not f
-                (FAIL "*** Missing function in all group:" funcs))
-              (if-not (call p f)
-                (do
-                  (vreset! (:pos p) pos)
-                  false)
-                (recur (rest fs))))))))
-    "all"))
+  (let [fv (vec funcs)
+        n (count fv)]
+    (name* "all"
+      (fn all-fn [p]
+        (let [pos @(:pos p)]
+          (loop [i 0]
+            (if (< i n)
+              (let [f (nth fv i)]
+                (when-not f
+                  (FAIL "*** Missing function in all group:" funcs))
+                (if (call p f)
+                  (recur (inc i))
+                  (do
+                    (vreset! (:pos p) pos)
+                    false)))
+              true))))
+      "all")))
 
 (defn any [parser & funcs]
-  (name* "any"
-    (fn any-fn [p]
-      (loop [fs funcs]
-        (if (empty? fs)
-          false
-          (if (call p (first fs))
-            true
-            (recur (rest fs))))))
-    "any"))
+  (let [fv (vec funcs)
+        n (count fv)]
+    (name* "any"
+      (fn any-fn [p]
+        (loop [i 0]
+          (if (< i n)
+            (if (call p (nth fv i))
+              true
+              (recur (inc i)))
+            false)))
+      "any")))
 
 (defn may [parser func]
   (name* "may"
@@ -1378,24 +1411,26 @@
       trace)))
 
 (defn but [parser & funcs]
-  (name* "but"
-    (fn but-fn [p]
-      (when-not (the-end p)
-        (let [pos1 @(:pos p)]
-          (when (call p (first funcs))
-            (let [pos2 @(:pos p)]
-              (vreset! (:pos p) pos1)
-              (loop [fs (rest funcs)]
-                (if (empty? fs)
-                  (do
-                    (vreset! (:pos p) pos2)
-                    true)
-                  (if (call p (first fs))
+  (let [fv (vec funcs)
+        n (count fv)]
+    (name* "but"
+      (fn but-fn [p]
+        (when-not (the-end p)
+          (let [pos1 @(:pos p)]
+            (when (call p (nth fv 0))
+              (let [pos2 @(:pos p)]
+                (vreset! (:pos p) pos1)
+                (loop [i 1]
+                  (if (< i n)
+                    (if (call p (nth fv i))
+                      (do
+                        (vreset! (:pos p) pos1)
+                        false)
+                      (recur (inc i)))
                     (do
-                      (vreset! (:pos p) pos1)
-                      false)
-                    (recur (rest fs))))))))))
-    "but"))
+                      (vreset! (:pos p) pos2)
+                      true))))))))
+      "but")))
 
 (defn chk [parser type expr]
   (let [trace (if TRACE (str "chk(" type "," (stringify expr) ")") "chk")]
@@ -1745,7 +1780,7 @@
     (vreset! (:end parser) (count input))
     (vreset! (:pos parser) 0)
     (vreset! (:state parser) [])
-    (vreset! (:memo parser) {})
+    (vreset! (:memo parser) (new-memo))
     (let [receiver @(:receiver parser)
           {:keys [prefixes all-roots base-roots]} (cb-dispatch receiver)]
       (vreset! (:cb-chains parser) prefixes)
