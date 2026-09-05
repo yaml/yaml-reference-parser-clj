@@ -165,7 +165,7 @@
 ;; Elsewhere the descriptor is the function metadata map.
 #?(:clj
    (deftype Rule [^clojure.lang.IFn f trace name ^long flags memo-id
-                  leaf gate]
+                  leaf gate ^objects ncache]
      clojure.lang.Fn
      clojure.lang.IFn
      (invoke [_ a] (.invoke f a))
@@ -176,6 +176,19 @@
      (meta [_] {:trace trace :name name :flags flags :memo-id memo-id
                 :leaf leaf :gate gate}))
    :default nil)
+
+;; A callback dispatch node (see build-cb-roots and frame-node in the
+;; parser namespace): the mangled chain name, whether the chain is a
+;; proper prefix of some callback key, the try/got/not handlers and the
+;; cache of child nodes keyed by rule name. A record on the JVM so the
+;; call path reads its fields directly; a map elsewhere.
+#?(:clj (defrecord Node [chain ext cb-try cb-got cb-not kids])
+   :default nil)
+
+(defn make-node [chain ext cb-try cb-got cb-not]
+  #?(:clj (Node. chain ext cb-try cb-got cb-not (volatile! {}))
+     :default {:chain chain :ext ext :cb-try cb-try :cb-got cb-got
+               :cb-not cb-not :kids (volatile! {})}))
 
 ;; Mutable parser and receiver state. On the JVM the holders are
 ;; records whose fields are volatiles and the p-get/p-set!/p-swap! and
@@ -190,9 +203,9 @@
    :default nil)
 
 #?(:clj
-   (defrecord Receiver [scalar-mode-rules events cache anchor tag tag-map
-                        tag-handle document-start document-end parser
-                        in-scalar first callback callbacks])
+   (defrecord Receiver [scalar-mode-rules events cache ctop anchor tag
+                        tag-map tag-handle document-start document-end
+                        parser in-scalar first callback callbacks])
    :default nil)
 
 #?(:clj
@@ -237,7 +250,15 @@
        (let [f (with-meta (gensym "f")
                  {:tag 'yaml_parser.parser.StateFrame})]
          `(let [~f ~frame]
-            (~(symbol (str ".-" (name field))) ~f)))))
+            (~(symbol (str ".-" (name field))) ~f))))
+     ;; Char equality without boxing: a char local from char-at and a
+     ;; char literal compare as ints, so no Character is allocated and
+     ;; no Util.equiv dispatch runs.
+     (defmacro ch= [a b]
+       `(== (int ~a) ~(if (char? b) (int b) `(int ~b))))
+     (defmacro nd-get [node field]
+       `(~(symbol (str ".-" (munge (name field))))
+         ~(vary-meta node assoc :tag 'yaml_parser.prelude.Node))))
    :default
    (do
      (defmacro p-get [parser field] `(deref (~field ~parser)))
@@ -249,13 +270,15 @@
        `(vreset! (~field ~receiver) ~val))
      (defmacro r-swap! [receiver field f & args]
        `(vswap! (~field ~receiver) ~f ~@args))
-     (defmacro sf-get [frame field] `(~field ~frame))))
+     (defmacro sf-get [frame field] `(~field ~frame))
+     (defmacro ch= [a b] `(= ~a ~b))
+     (defmacro nd-get [node field] `(~field ~node))))
 
 (defn name* [name func trace]
   (when COUNT (count! :name*))
   (let [t (or trace name)]
     #?(:clj (Rule. func t name (rule-flags t) (get memo-rule-ids t)
-                   nil nil)
+                   nil nil (object-array 1))
        :default (with-meta func {:trace t
                                  :name name
                                  :flags (rule-flags t)
@@ -295,18 +318,29 @@
    :default
    (defn rule-gate [r] (:gate r)))
 
+;; JVM only: the wrapped function itself, so call and invoke skip the
+;; Rule.invoke hop, and the one-entry dispatch node cache (see node-for
+;; in the parser namespace).
+#?(:clj
+   (definline rule-fn [r] `(let [r# ~r] (.-f ^Rule r#)))
+   :default nil)
+
+#?(:clj
+   (definline rule-ncache [r] `(let [r# ~r] (.-ncache ^Rule r#)))
+   :default nil)
+
 ;; Mark a rule as a leaf matcher, or attach a lookahead gate (see
 ;; leaf* and gate* in the parser namespace).
 (defn leaf-rule [f]
   #?(:clj (let [^Rule r f]
             (Rule. (.-f r) (.-trace r) (.-name r) (.-flags r)
-                   (.-memo-id r) true (.-gate r)))
+                   (.-memo-id r) true (.-gate r) (object-array 1)))
      :default (vary-meta f assoc :leaf true)))
 
 (defn gate-rule [f pred]
   #?(:clj (let [^Rule r f]
             (Rule. (.-f r) (.-trace r) (.-name r) (.-flags r)
-                   (.-memo-id r) (.-leaf r) pred))
+                   (.-memo-id r) (.-leaf r) pred (object-array 1)))
      :default (vary-meta f assoc :gate pred)))
 
 ;; Unicode helpers

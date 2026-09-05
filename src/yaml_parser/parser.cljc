@@ -211,12 +211,11 @@
   (let [callbacks (:callbacks receiver)]
     (reduce (fn [acc name]
               (assoc acc name
-                     {:chain name
-                      :ext (contains? prefixes name)
-                      :cbs {:try (get callbacks (str "try__" name))
-                            :got (get callbacks (str "got__" name))
-                            :not (get callbacks (str "not__" name))}
-                      :kids (volatile! {})}))
+                     (make-node name
+                                (contains? prefixes name)
+                                (get callbacks (str "try__" name))
+                                (get callbacks (str "got__" name))
+                                (get callbacks (str "not__" name)))))
             {}
             callback-rules)))
 
@@ -241,38 +240,57 @@
     (when (pos? (bit-and flags FLAG-CBROOT))
       (get (p-get parser :cb-roots) name))
     (when parent-node
-      (let [kids (:kids parent-node)
+      (let [kids (nd-get parent-node :kids)
             k (get @kids name ::miss)]
         (if (identical? k ::miss)
           (let [mangled (if-let [[_ c] (re-matches #"chr\((.)\)" name)]
                           (str "x" (hex-char c))
                           (str/replace name #"\(.*" ""))
-                chain (str (:chain parent-node) "__" mangled)
+                chain (str (nd-get parent-node :chain) "__" mangled)
                 callbacks (:callbacks (p-get parser :receiver))
                 try-cb (get callbacks (str "try__" chain))
                 got-cb (get callbacks (str "got__" chain))
                 not-cb (get callbacks (str "not__" chain))
                 ext (contains? (p-get parser :cb-chains) chain)
                 node (when (or try-cb got-cb not-cb ext)
-                       {:chain chain
-                        :ext ext
-                        :cbs {:try try-cb :got got-cb :not not-cb}
-                        :kids (volatile! {})})]
+                       (make-node chain ext try-cb got-cb not-cb))]
             (vswap! kids assoc name node)
             node)
           k)))))
+
+;; The dispatch node for a call of rule r under frame curr. On the JVM
+;; each Rule keeps a one-entry cache: the node is a pure function of
+;; the parent node (of the current cb-roots map for anchor rules), so
+;; a hit skips the kids map lookup. The entry is one immutable pair,
+;; so concurrent parses sharing a rule value only ever see a
+;; consistent pair.
+(defn- node-for [parser r curr ^long flags]
+  #?(:clj
+     (let [key (if (pos? (bit-and flags FLAG-ANCHOR))
+                 (when (pos? (bit-and flags FLAG-CBROOT))
+                   (p-get parser :cb-roots))
+                 (sf-get curr :node))]
+       (when key
+         (let [^objects c (rule-ncache r)
+               e (aget c 0)]
+           (if (and e (identical? (.key ^clojure.lang.MapEntry e) key))
+             (.val ^clojure.lang.MapEntry e)
+             (let [node (frame-node parser (sf-get curr :node)
+                                    (rule-trace r) flags)]
+               (aset c 0 (clojure.lang.MapEntry. key node))
+               node)))))
+     :default (frame-node parser (sf-get curr :node) (rule-trace r) flags)))
 
 (defn state-push
   ([parser name]
    (let [curr (state-curr parser)
          flags (rule-flags name)]
      (state-push parser name
-                 (frame-node parser (:node curr) name flags)
+                 (frame-node parser (sf-get curr :node) name flags)
                  flags)))
-  ([parser name node flags]
+  ([parser name node ^long flags]
    (let [parent (p-get parser :state)
          curr (or parent default-state)
-         flags (long flags)
          full (cond
                 (pos? (bit-and flags FLAG-FULL-CLEAR)) false
                 (pos? (bit-and flags FLAG-FULL-ROOT)) true
@@ -290,27 +308,38 @@
                            (sf-get curr :t)
                            full
                            parent
-                           (and (not full) (not (:ext node))))))))
+                           (and (not full)
+                                (not (and node (nd-get node :ext)))))))))
 
 (defn state-pop [parser]
   (let [child (p-get parser :state)
         parent (sf-get child :parent)]
     (p-set! parser :state
             (when parent
-              (assoc parent
-                     :beg (:beg child)
-                     :end (p-get parser :pos))))))
+              #?(:clj (let [^StateFrame p parent]
+                        (StateFrame. (.-name p) (.-node p) (.-doc p)
+                                     (.-lvl p) (sf-get child :beg)
+                                     (p-get parser :pos) (.-m p) (.-t p)
+                                     (.-full p) (.-parent p) (.-direct p)))
+                 :default (assoc (assoc parent :beg (:beg child))
+                                 :end (p-get parser :pos)))))))
 
-(defn receive [parser node type pos]
-  (when-let [receiver-fn (get (:cbs node) type)]
-    (let [curr-pos (p-get parser :pos)
-          text (if (<= pos curr-pos)
-                 (text-between parser pos curr-pos)
-                 "")]
-      (receiver-fn (p-get parser :receiver)
-                   {:text text
-                    :state (state-curr parser)
-                    :start pos}))))
+(defn receive [parser receiver-fn pos]
+  (let [curr-pos (p-get parser :pos)
+        text (if (<= pos curr-pos)
+               (text-between parser pos curr-pos)
+               "")]
+    (receiver-fn (p-get parser :receiver)
+                 {:text text
+                  :state (state-curr parser)
+                  :start pos})))
+
+;; Fire the try/got/not handler of a dispatch node, if any.
+(defmacro receive-cb [parser node field pos]
+  `(let [n# ~node]
+     (when n#
+       (when-let [f# (nd-get n# ~field)]
+         (receive ~parser f# ~pos)))))
 
 ;; Memoization support. A memo record stores the parse outcome of a
 ;; whitelisted rule at a position: {:value :end-pos :events :entry-vols
@@ -385,15 +414,20 @@
      :glj (p-swap! parser :memo assoc key entry)
      :lg (p-swap! parser :memo assoc key entry)))
 
+;; Number of open receiver cache levels (see receiver push-event).
+(defn- cache-depth ^long [receiver]
+  (+ (count (r-get receiver :cache))
+     (if (r-get receiver :ctop) 1 0)))
+
 (defn- memo-frame-len [receiver top?]
   (if top?
     (count (r-get receiver :events))
-    (count (peek (r-get receiver :cache)))))
+    (count (r-get receiver :ctop))))
 
 (defn- memo-delta [receiver top? base]
   (let [frame (if top?
                 (r-get receiver :events)
-                (peek (r-get receiver :cache)))]
+                (r-get receiver :ctop))]
     (subvec frame base)))
 
 (defn- memo-replay! [parser receiver top? hit]
@@ -401,9 +435,7 @@
   (when (pos? (count (:events hit)))
     (if top?
       (r-swap! receiver :events into (:events hit))
-      (let [c (r-get receiver :cache)]
-        (r-set! receiver :cache
-                (conj (pop c) (into (peek c) (:events hit)))))))
+      (r-swap! receiver :ctop into (:events hit))))
   (memo-restore-vols! receiver (:exit-vols hit))
   (:value hit))
 
@@ -419,11 +451,11 @@
     a))
 
 (defn- check-type! [trace type value]
-  (when (and (not= type "any")
-             (if (= type "boolean")
-               (not (or (nil? value)
-                        (true? value)
-                        (false? value)))
+  (when (if (or (identical? type "boolean") (= type "boolean"))
+          (not (or (nil? value)
+                   (true? value)
+                   (false? value)))
+          (and (not= type "any")
                (not= (typeof* value) type)))
     (FAIL (str "Calling '" trace "' returned '" (typeof* value)
                "' instead of '" type "'"))))
@@ -444,12 +476,15 @@
            (FAIL (str "Bad call type '" (typeof* func) "' for '" func "'")))
 
          (let [r (rule-of func)
+               func #?(:clj (if r (rule-fn r) func) :default func)
                trace (if r (rule-trace r) (str func))
                flags #?(:clj (if r (rule-bits r) (rule-flags trace))
                         :default (long (or (:flags r)
                                            (rule-flags trace))))
                curr (state-curr parser)
-               node (frame-node parser (sf-get curr :node) trace flags)
+               node (if r
+                      (node-for parser r curr flags)
+                      (frame-node parser (sf-get curr :node) trace flags))
                ;; Frameless additionally requires the parent node to be
                ;; non-extensible: a skipped frame's descendants resolve
                ;; their chains against the nearest real ancestor, so
@@ -469,17 +504,22 @@
                ;; Rule vectors carry the arguments after the function;
                ;; the common arities are applied directly so no
                ;; argument vector is built per call.
-               nargs (long (if fvec (count fvec) 1))
+               nargs (if fvec
+                       #?(:clj (long (.count ^clojure.lang.Counted fvec))
+                          :default (long (count fvec)))
+                       1)
                gate (when r (rule-gate r))
-               bool-type? (= type "boolean")]
+               bool-type? (or (identical? type "boolean")
+                              (= type "boolean"))]
            (if (and gate
                     (not (gate parser))
                     ;; A failed gate skips the frame and the memo probe
                     ;; only when the rule itself has no try/not
                     ;; callbacks to fire; otherwise the body gate fails
                     ;; inside the frame exactly as before.
-                    (let [cbs (:cbs node)]
-                      (and (nil? (:try cbs)) (nil? (:not cbs)))))
+                    (or (nil? node)
+                        (and (nil? (nd-get node :cb-try))
+                             (nil? (nd-get node :cb-not)))))
              (do
                (when COUNT
                  (count! trace)
@@ -528,7 +568,7 @@
                            (if (or (fn? v) (vector? v))
                              (invoke parser v)
                              v))]
-               (check-type! trace type value)
+               (when-not (identical? type "any") (check-type! trace type value))
                value)
 
              ;; Slow path: full frame, receive dispatch, memoization
@@ -542,7 +582,7 @@
                      memo? (and MEMO
                                 bool-type?
                                 (pos? (bit-and flags FLAG-MEMO))
-                                (nil? (some-> (:callback receiver) deref)))
+                                (nil? (r-get receiver :callback)))
                      c1 (if memo? (memo-arg-code a1) 0)
                      c2 (if memo? (memo-arg-code a2) 0)
                      memo? (and memo?
@@ -557,7 +597,7 @@
                      memo? (and memo? memo-id
                                 (< nargs 4) (>= c1 0) (>= c2 0)
                                 (< (long pos) 268435456))
-                     top? (when memo? (empty? (r-get receiver :cache)))
+                     top? (when memo? (nil? (r-get receiver :ctop)))
                      key (when memo?
                            (bit-or
                             (memo-key pos memo-id c1 c2)
@@ -576,9 +616,9 @@
                      value
                      (if hit
                        (memo-replay! parser receiver top? hit)
-                       (let [depth (when memo? (count (r-get receiver :cache)))
+                       (let [depth (when memo? (cache-depth receiver))
                              base (when memo? (memo-frame-len receiver top?))
-                             _ (receive parser node :try pos)
+                             _ (receive-cb parser node :cb-try pos)
                              value (let [v (case nargs
                                               1 (func parser)
                                               2 (func parser a1)
@@ -588,20 +628,20 @@
                                      (if (or (fn? v) (vector? v))
                                        (invoke parser v)
                                        v))]
-                         (check-type! trace type value)
+                         (when-not (identical? type "any") (check-type! trace type value))
 
                          ;; Handle result
                          (when bool-type?
                            (if value
-                             (receive parser node :got pos)
-                             (receive parser node :not pos)))
+                             (receive-cb parser node :cb-got pos)
+                             (receive-cb parser node :cb-not pos)))
 
                          ;; The cache-depth check guards against a rule
                          ;; that leaves the receiver frame stack
                          ;; unbalanced; such a result cannot be replayed
                          ;; from its entry frame.
                          (when (and memo?
-                                    (= depth (count (r-get receiver :cache))))
+                                    (= depth (cache-depth receiver)))
                            (memo-put! parser key
                                    {:value value
                                     :end-pos (p-get parser :pos)
@@ -648,8 +688,10 @@
         (let [gate (rule-gate r)]
           (if (and gate (not (gate parser)))
             false
-            (let [v (if fvec
-                      (case (count fvec)
+            (let [func #?(:clj (rule-fn r) :default func)
+                  v (if fvec
+                      (case #?(:clj (long (.count ^clojure.lang.Counted fvec))
+                               :default (count fvec))
                         2 (func parser (call-arg parser (nth fvec 1)))
                         3 (func parser
                                 (call-arg parser (nth fvec 1))
@@ -676,11 +718,11 @@
 
 ;; Special functions - internal versions
 (defn start-of-line* [parser]
-  (let [pos (p-get parser :pos)
+  (let [pos (long (p-get parser :pos))
         input (input* parser)]
-    (or (= pos 0)
-        (>= pos (p-get parser :end))
-        (= (char-at input (dec pos)) \newline))))
+    (or (== pos 0)
+        (>= pos (long (p-get parser :end)))
+        (ch= (char-at input (dec pos)) \newline))))
 
 (defn end-of-stream* [parser]
   (>= (p-get parser :pos) (p-get parser :end)))
@@ -697,15 +739,15 @@
      (let [len #?(:clj (.length ^String input) :glj (count input))]
        (and (<= (+ pos 3) len)
             (let [c (char-at input pos)]
-              (and (or (= c \-) (= c \.))
-                   (= c (char-at input (inc pos)))
-                   (= c (char-at input (+ pos 2)))))
+              (and (or (ch= c \-) (ch= c \.))
+                   (ch= c (char-at input (inc pos)))
+                   (ch= c (char-at input (+ pos 2)))))
             (or (= (+ pos 3) len)
                 (let [c (char-at input (+ pos 3))]
                   ;; Java \s is [ \t\n\x0B\f\r]
-                  (or (= c \space) (= c \tab) (= c \newline)
-                      (= c \return) (= c \formfeed)
-                      (= c (char 11)))))))))
+                  (or (ch= c \space) (ch= c \tab) (ch= c \newline)
+                      (ch= c \return) (ch= c \formfeed)
+                      (ch= c (char 11)))))))))
 
 (defn the-end [parser]
   (or (end-of-stream* parser)
@@ -780,14 +822,14 @@
           false
           (let [ch (char-at input i)]
             (cond
-              (or (= ch \space) (= ch \tab)
-                  (= ch \newline) (= ch \return))
+              (or (ch= ch \space) (ch= ch \tab)
+                  (ch= ch \newline) (ch= ch \return))
               (recur (inc i))
 
-              (= ch \#)
+              (ch= ch \#)
               (recur (long (loop [j (inc i)]
                              (if (and (< j end)
-                                      (not= (char-at input j) \newline))
+                                      (not (ch= (char-at input j) \newline)))
                                (recur (inc j))
                                j))))
 
@@ -812,12 +854,12 @@
           pos (long (p-get parser :pos))
           n (rng-count r)]
       (or (zero? pos)
-          (= (char-at input (dec pos)) \newline)
+          (ch= (char-at input (dec pos)) \newline)
           (loop [i pos]
             (if (>= i end)
               false
               (let [ch (char-at input i)]
-                (if (or (= ch \space) (= ch \tab))
+                (if (or (ch= ch \space) (ch= ch \tab))
                   (recur (inc i))
                   (in-ranges? (cp-at input i) r n)))))))
     true))
@@ -849,17 +891,17 @@
           i (long (loop [i (long (p-get parser :pos))]
                     (if (and (< i end)
                              (let [ch (char-at input i)]
-                               (or (= ch \space) (= ch \tab))))
+                               (or (ch= ch \space) (ch= ch \tab))))
                       (recur (inc i))
                       i)))
           j (long (if (>= i end)
                     -1
                     (let [ch (char-at input i)]
                       (cond
-                        (= ch \newline) (inc i)
-                        (= ch \return)
+                        (ch= ch \newline) (inc i)
+                        (ch= ch \return)
                         (if (and (< (inc i) end)
-                                 (= (char-at input (inc i)) \newline))
+                                 (ch= (char-at input (inc i)) \newline))
                           (+ i 2)
                           (inc i))
                         :else -1))))]
@@ -867,23 +909,23 @@
         false
         (loop [i j]
           (let [k (long (loop [k i]
-                          (if (and (< k end) (= (char-at input k) \space))
+                          (if (and (< k end) (ch= (char-at input k) \space))
                             (recur (inc k))
                             k)))
                 m (long (loop [m k]
                           (if (and (< m end)
                                    (let [ch (char-at input m)]
-                                     (or (= ch \space) (= ch \tab))))
+                                     (or (ch= ch \space) (ch= ch \tab))))
                             (recur (inc m))
                             m)))]
             (if (>= m end)
               false
               (let [ch (char-at input m)]
                 (cond
-                  (= ch \newline) (recur (inc m))
-                  (= ch \return)
+                  (ch= ch \newline) (recur (inc m))
+                  (ch= ch \return)
                   (recur (if (and (< (inc m) end)
-                                  (= (char-at input (inc m)) \newline))
+                                  (ch= (char-at input (inc m)) \newline))
                            (+ m 2)
                            (inc m)))
                   :else (and (>= (- k i) n)
@@ -1066,14 +1108,14 @@
              (let [q (long (loop [i pos]
                                (if (< i end)
                                  (let [ch (char-at input i)]
-                                   (if (or (= ch \space) (= ch \tab))
+                                   (if (or (ch= ch \space) (ch= ch \tab))
                                      (recur (inc i))
                                      i))
                                  i)))
                    w (if (or (>= q end)
                              (and doc
                                   (or (zero? q)
-                                      (= (char-at input (dec q)) \newline))
+                                      (ch= (char-at input (dec q)) \newline))
                                   #?(:clj (doc-end-marker? input q)
                                      :glj (doc-end-marker? input q)
                                      :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
@@ -1082,8 +1124,8 @@
                        (let [cp (cp-at input q)]
                          (cond
                            (and (in-ranges? cp safe sn)
-                                (not= cp 0x3A)
-                                (not= cp 0x23))
+                                (not (== cp 0x3A))
+                                (not (== cp 0x23)))
                            #?(:clj (Character/charCount cp) :glj 1 :lg 1)
 
                            (= cp 0x23)
@@ -1136,7 +1178,7 @@
              (if (or (>= cur end)
                      (and doc
                           (or (zero? cur)
-                              (= (char-at input (dec cur)) \newline))
+                              (ch= (char-at input (dec cur)) \newline))
                           #?(:clj (doc-end-marker? input cur)
                              :glj (doc-end-marker? input cur)
                              :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
@@ -1146,7 +1188,7 @@
                  (cond
                    (= cp 0x27)
                    (if (and (< (inc cur) end)
-                            (= (char-at input (inc cur)) \'))
+                            (ch= (char-at input (inc cur)) \'))
                      (recur (+ cur 2) (+ cur 2))
                      (finish cur commit))
 
@@ -1213,7 +1255,7 @@
              (if (or (>= cur end)
                      (and doc
                           (or (zero? cur)
-                              (= (char-at input (dec cur)) \newline))
+                              (ch= (char-at input (dec cur)) \newline))
                           #?(:clj (doc-end-marker? input cur)
                              :glj (doc-end-marker? input cur)
                              :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
@@ -1271,7 +1313,7 @@
          (let [input (input* p)
                end (long (p-get p :end))]
            (loop [i (long (p-get p :pos))]
-             (if (and (< i end) (= (char-at input i) \space))
+             (if (and (< i end) (ch= (char-at input i) \space))
                (recur (inc i))
                (p-set! p :pos i)))))
        true)
@@ -1288,13 +1330,13 @@
              w (loop [i pos]
                  (if (and (< i end)
                           (let [ch (char-at input i)]
-                            (or (= ch \space) (= ch \tab))))
+                            (or (ch= ch \space) (ch= ch \tab))))
                    (recur (inc i))
                    (- i pos)))]
          (cond
            (pos? w) (do (p-set! p :pos (+ pos w)) true)
            (or (zero? pos)
-               (= (char-at input (dec pos)) \newline)) true
+               (ch= (char-at input (dec pos)) \newline)) true
            :else false)))
      "sep+")))
 
@@ -1322,7 +1364,7 @@
   (let [end (long end)
         line-start? (fn [pos]
                              (or (zero? pos)
-                                 (= (char-at input (dec pos)) \newline)))
+                                 (ch= (char-at input (dec pos)) \newline)))
                marker? (fn [pos]
                          (and doc (line-start? pos)
                               #?(:clj (doc-end-marker? input pos)
@@ -1339,8 +1381,8 @@
                                    (loop [i pos]
                                      (if (and (< i end)
                                               (let [ch (char-at input i)]
-                                                (or (= ch \space)
-                                                    (= ch \tab))))
+                                                (or (ch= ch \space)
+                                                    (ch= ch \tab))))
                                        (recur (inc i))
                                        (- i pos))))]
                            (when (or (pos? w) (line-start? pos))
@@ -1348,7 +1390,7 @@
                ;; optional c-nb-comment-text; always returns a pos
                text-end (fn [pos]
                           (if (and (< pos end)
-                                   (= (char-at input pos) \#)
+                                   (ch= (char-at input pos) \#)
                                    (not (marker? pos)))
                             (loop [i (inc pos)]
                               (if (< i end)
@@ -1365,10 +1407,10 @@
                          (cond
                            (>= pos end) pos
                            (marker? pos) nil
-                           (= (char-at input pos) \newline) (inc pos)
-                           (= (char-at input pos) \return)
+                           (ch= (char-at input pos) \newline) (inc pos)
+                           (ch= (char-at input pos) \return)
                            (if (and (< (inc pos) end)
-                                    (= (char-at input (inc pos)) \newline))
+                                    (ch= (char-at input (inc pos)) \newline))
                              (+ pos 2)
                              (inc pos))
                            :else nil))
@@ -1434,7 +1476,7 @@
                            (loop [i (long pos)]
                              (if (and (< i end)
                                       (let [ch (char-at input i)]
-                                        (or (= ch \space) (= ch \tab))))
+                                        (or (ch= ch \space) (ch= ch \tab))))
                                (recur (inc i))
                                i)))]
            (or (when-let [c (comments* input end
@@ -1443,7 +1485,7 @@
                  (let [c (long c)
                        sp (loop [i c]
                             (if (and (< i (min end (+ c n)))
-                                     (= (char-at input i) \space))
+                                     (ch= (char-at input i) \space))
                               (recur (inc i))
                               (- i c)))]
                    (when (= sp n)
@@ -1453,7 +1495,7 @@
                  (cond
                    (> w pos0) (do (p-set! p :pos w) true)
                    (or (zero? pos0)
-                       (= (char-at input (dec pos0)) \newline)) true
+                       (ch= (char-at input (dec pos0)) \newline)) true
                    :else false)))))
        "sep-lines"))))
 
@@ -1473,14 +1515,14 @@
        (when-not (the-end p)
          (let [c (char-at (input* p) (p-get p :pos))]
            (cond
-             (= c \return)
+             (ch= c \return)
              (do (p-swap! p :pos inc)
                  (when (and (not (the-end p))
-                            (= (char-at (input* p) (p-get p :pos)) \newline))
+                            (ch= (char-at (input* p) (p-get p :pos)) \newline))
                    (p-swap! p :pos inc))
                  true)
 
-             (= c \newline)
+             (ch= c \newline)
              (do (p-swap! p :pos inc)
                  true)
 
@@ -1497,7 +1539,7 @@
                (name* trace
                  (fn chr-fn [p]
                    (when-not (the-end p)
-                     (when (= (char-at (input* p) (p-get p :pos))
+                     (when (ch= (char-at (input* p) (p-get p :pos))
                               #?(:clj (.charValue ^Character c)
                                  :glj c
                                  :lg c))
@@ -1570,7 +1612,7 @@
                      (>= pos end)
                      (and doc
                           (or (zero? pos)
-                              (= (char-at input (dec pos)) \newline))
+                              (ch= (char-at input (dec pos)) \newline))
                           #?(:clj (doc-end-marker? input pos)
                              :glj (doc-end-marker? input pos)
                              :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
@@ -1956,7 +1998,7 @@
                     (let [c #?(:clj (.charAt input (dec pos))
                                :glj (char-at input (dec pos))
                                :lg (char-at input (dec pos)))]
-                      (or (= c \-) (= c \?) (= c \:))))
+                      (or (ch= c \-) (ch= c \?) (ch= c \:))))
         [pre-len m-raw]
         (loop [line-start pos]
           (let [sp-end (scan-spaces input line-start len)

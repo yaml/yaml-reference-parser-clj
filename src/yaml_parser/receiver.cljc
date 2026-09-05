@@ -90,6 +90,7 @@
   (let [fields {:scalar-mode-rules scalar-mode-rules
                 :events (volatile! [])
                 :cache (volatile! [])
+                :ctop (volatile! nil)
                 :anchor (volatile! nil)
                 :tag (volatile! nil)
                 :tag-map (volatile! {})
@@ -122,46 +123,63 @@
     (push-event receiver event)
     event))
 
+;; Event caching: ctop holds the innermost open event list (nil when
+;; no cache level is open) and cache holds the enclosing levels, so
+;; caching an event is one conj instead of a pop, a conj and a nested
+;; conj on a vector of vectors.
 (defn push-event [receiver event]
-  (let [cache (r-get receiver :cache)]
-    (if (pos? (count cache))
-      (r-set! receiver :cache (conj (pop cache) (conj (peek cache) event)))
-      (do
-        (when (and (:event event)
-                   (case (:event event)
+  (if-let [top (r-get receiver :ctop)]
+    (r-set! receiver :ctop (conj top event))
+    (do
+      (let [ev (:event event)]
+        (when (and ev
+                   (case ev
                      ("mapping_start" "sequence_start" "scalar") true
                      false))
-          (check-document-start receiver))
-        (send-event receiver event)))))
+          (check-document-start receiver)))
+      (send-event receiver event))))
+
+;; Close the innermost cache level and return its events (nil when no
+;; level is open).
+(defn- cache-pop! [receiver]
+  (let [top (r-get receiver :ctop)]
+    (when top
+      (let [stack (r-get receiver :cache)]
+        (if #?(:clj (pos? (.count ^clojure.lang.Counted stack))
+               :default (pos? (count stack)))
+          (do (r-set! receiver :ctop (peek stack))
+              (r-set! receiver :cache (pop stack)))
+          (r-set! receiver :ctop nil))))
+    top))
 
 (defn cache-up
   ([receiver] (cache-up receiver nil))
   ([receiver event]
-   (r-swap! receiver :cache conj [])
+   (when-let [top (r-get receiver :ctop)]
+     (r-swap! receiver :cache conj top))
+   (r-set! receiver :ctop [])
    (when event
      (add-event receiver event))))
 
 (defn cache-down
   ([receiver] (cache-down receiver nil))
   ([receiver event]
-   (let [events (peek (r-get receiver :cache))]
+   (let [events (cache-pop! receiver)]
      (when-not events
        (FAIL "cache_down"))
-     (r-swap! receiver :cache pop)
      (doseq [e events]
        (push-event receiver e))
      (when event
        (add-event receiver event)))))
 
 (defn cache-drop [receiver]
-  (let [events (peek (r-get receiver :cache))]
+  (let [events (cache-pop! receiver)]
     (when-not events
       (FAIL "cache_drop"))
-    (r-swap! receiver :cache pop)
     events))
 
 (defn cache-get [receiver type]
-  (let [last-cache (peek (r-get receiver :cache))]
+  (let [last-cache (r-get receiver :ctop)]
     (when (and last-cache
                (seq last-cache)
                (= (:event (first last-cache)) type))
