@@ -155,6 +155,14 @@
   (when (fn? f)
     (:trace (meta f))))
 
+;; True only under the Clojure JVM compiler, where a rule value is a
+;; Rule object and the state holders are read through typed field
+;; access (see the macros below). babashka reads the :clj branches for
+;; JVM string access, but its interpreter cannot define an IFn deftype
+;; or call Volatile methods, so for rules and state it takes the
+;; portable forms like Glojure and let-go.
+(def ^:const DIRECT #?(:bb false :clj true :default false))
+
 ;; name* wraps a rule function with its descriptor: the trace name plus
 ;; the precomputed rule flags and memo id, which call and invoke read
 ;; without any per-call lookup.
@@ -162,8 +170,10 @@
 ;; one object. It is invoked through IFn with no argument seq (with-meta
 ;; on a fn returns a RestFn that applies the fn through a seq on every
 ;; call) and readable through IMeta for the trace and debug paths.
-;; Elsewhere the descriptor is the function metadata map.
-#?(:clj
+;; Elsewhere (and under babashka) the descriptor is the function
+;; metadata map.
+#?(:bb nil
+   :clj
    (deftype Rule [^clojure.lang.IFn f trace name ^long flags memo-id
                   leaf gate ^objects ncache]
      clojure.lang.Fn
@@ -208,137 +218,155 @@
                         parser in-scalar first callback callbacks])
    :default nil)
 
-#?(:clj
-   (do
-     (defn- vol-field
-       "Form reading the volatile in field of the record holder, typed."
-       [cls holder field]
-       (with-meta (list (symbol (str ".-" (name field)))
-                        (with-meta holder {:tag cls}))
-                  {:tag 'clojure.lang.Volatile}))
+(defn- vol-field
+  "Form reading the volatile in field of the record holder, typed."
+  [cls holder field]
+  (with-meta (list (symbol (str ".-" (name field)))
+                   (with-meta holder {:tag cls}))
+             {:tag 'clojure.lang.Volatile}))
 
-     (defn- vol-get-form [cls holder field]
-       (let [h (gensym "h")]
-         `(let [~h ~holder] (.deref ~(vol-field cls h field)))))
+(defn- vol-get-form [cls holder field]
+  (let [h (gensym "h")]
+    `(let [~h ~holder] (.deref ~(vol-field cls h field)))))
 
-     (defn- vol-set-form [cls holder field val]
-       (let [h (gensym "h")]
-         `(let [~h ~holder] (.reset ~(vol-field cls h field) ~val))))
+(defn- vol-set-form [cls holder field val]
+  (let [h (gensym "h")]
+    `(let [~h ~holder] (.reset ~(vol-field cls h field) ~val))))
 
-     (defn- vol-swap-form [cls holder field f args]
-       (let [h (gensym "h")
-             v (with-meta (gensym "v") {:tag 'clojure.lang.Volatile})]
-         `(let [~h ~holder
-                ~v ~(vol-field cls h field)]
-            (.reset ~v (~f (.deref ~v) ~@args)))))
+(defn- vol-swap-form [cls holder field f args]
+  (let [h (gensym "h")
+        v (with-meta (gensym "v") {:tag 'clojure.lang.Volatile})]
+    `(let [~h ~holder
+           ~v ~(vol-field cls h field)]
+       (.reset ~v (~f (.deref ~v) ~@args)))))
 
-     (defmacro p-get [parser field]
-       (vol-get-form `Parser parser field))
-     (defmacro p-set! [parser field val]
-       (vol-set-form `Parser parser field val))
-     (defmacro p-swap! [parser field f & args]
-       (vol-swap-form `Parser parser field f args))
-     (defmacro r-get [receiver field]
-       (vol-get-form `Receiver receiver field))
-     (defmacro r-set! [receiver field val]
-       (vol-set-form `Receiver receiver field val))
-     (defmacro r-swap! [receiver field f & args]
-       (vol-swap-form `Receiver receiver field f args))
-     ;; Field read of a parser StateFrame record (defined in the
-     ;; parser namespace, so the hint names the class directly).
-     (defmacro sf-get [frame field]
-       (let [f (with-meta (gensym "f")
-                 {:tag 'yaml_parser.parser.StateFrame})]
-         `(let [~f ~frame]
-            (~(symbol (str ".-" (name field))) ~f))))
-     ;; Char equality without boxing: a char local from char-at and a
-     ;; char literal compare as ints, so no Character is allocated and
-     ;; no Util.equiv dispatch runs.
-     (defmacro ch= [a b]
-       `(== (int ~a) ~(if (char? b) (int b) `(int ~b))))
-     (defmacro nd-get [node field]
-       `(~(symbol (str ".-" (munge (name field))))
-         ~(vary-meta node assoc :tag 'yaml_parser.prelude.Node))))
-   :default
-   (do
-     (defmacro p-get [parser field] `(deref (~field ~parser)))
-     (defmacro p-set! [parser field val] `(vreset! (~field ~parser) ~val))
-     (defmacro p-swap! [parser field f & args]
-       `(vswap! (~field ~parser) ~f ~@args))
-     (defmacro r-get [receiver field] `(deref (~field ~receiver)))
-     (defmacro r-set! [receiver field val]
-       `(vreset! (~field ~receiver) ~val))
-     (defmacro r-swap! [receiver field f & args]
-       `(vswap! (~field ~receiver) ~f ~@args))
-     (defmacro sf-get [frame field] `(~field ~frame))
-     (defmacro ch= [a b] `(= ~a ~b))
-     (defmacro nd-get [node field] `(~field ~node))))
+(defmacro p-get [parser field]
+  (if DIRECT
+    (vol-get-form `Parser parser field)
+    `(deref (~field ~parser))))
+
+(defmacro p-set! [parser field val]
+  (if DIRECT
+    (vol-set-form `Parser parser field val)
+    `(vreset! (~field ~parser) ~val)))
+
+(defmacro p-swap! [parser field f & args]
+  (if DIRECT
+    (vol-swap-form `Parser parser field f args)
+    `(vswap! (~field ~parser) ~f ~@args)))
+
+(defmacro r-get [receiver field]
+  (if DIRECT
+    (vol-get-form `Receiver receiver field)
+    `(deref (~field ~receiver))))
+
+(defmacro r-set! [receiver field val]
+  (if DIRECT
+    (vol-set-form `Receiver receiver field val)
+    `(vreset! (~field ~receiver) ~val)))
+
+(defmacro r-swap! [receiver field f & args]
+  (if DIRECT
+    (vol-swap-form `Receiver receiver field f args)
+    `(vswap! (~field ~receiver) ~f ~@args)))
+
+;; Field read of a parser StateFrame record (defined in the parser
+;; namespace, so the hint names the class directly).
+(defmacro sf-get [frame field]
+  (if DIRECT
+    (let [f (with-meta (gensym "f")
+              {:tag 'yaml_parser.parser.StateFrame})]
+      `(let [~f ~frame]
+         (~(symbol (str ".-" (name field))) ~f)))
+    `(~field ~frame)))
+
+;; Char equality without boxing on the JVM: a char local from char-at
+;; and a char literal compare as ints, so no Character is allocated
+;; and no Util.equiv dispatch runs.
+(defmacro ch= [a b]
+  (if DIRECT
+    `(== (int ~a) ~(if (char? b) (int b) `(int ~b)))
+    `(= ~a ~b)))
+
+(defmacro nd-get [node field]
+  (if DIRECT
+    `(~(symbol (str ".-" (munge (name field))))
+      ~(vary-meta node assoc :tag 'yaml_parser.prelude.Node))
+    `(~field ~node)))
+
+;; Count of a vector local: a direct Counted call on the JVM.
+(defmacro vcount [v]
+  (if DIRECT
+    `(.count ~(vary-meta v assoc :tag 'clojure.lang.Counted))
+    `(count ~v)))
 
 (defn name* [name func trace]
   (when COUNT (count! :name*))
-  (let [t (or trace name)]
-    #?(:clj (Rule. func t name (rule-flags t) (get memo-rule-ids t)
+  (let [t (or trace name)
+        desc {:trace t
+              :name name
+              :flags (rule-flags t)
+              :memo-id (get memo-rule-ids t)}]
+    #?(:bb (with-meta func desc)
+       :clj (Rule. func t name (:flags desc) (:memo-id desc)
                    nil nil (object-array 1))
-       :default (with-meta func {:trace t
-                                 :name name
-                                 :flags (rule-flags t)
-                                 :memo-id (get memo-rule-ids t)}))))
+       :default (with-meta func desc))))
 
 ;; Rule descriptor access for call and invoke. rule-of returns the
 ;; descriptor of a rule value (nil for anything else) and the accessors
-;; read one field of it; on the JVM they inline to field reads.
-#?(:clj
-   (definline rule-of [f]
-     `(let [f# ~f] (when (instance? Rule f#) f#)))
-   :default
-   (defn rule-of [f] (meta f)))
+;; read one field of it; on the JVM they expand to field reads.
+(defmacro rule-of [f]
+  (if DIRECT
+    `(let [f# ~f] (when (instance? Rule f#) f#))
+    `(meta ~f)))
 
-#?(:clj
-   (definline rule-trace [r] `(let [r# ~r] (.-trace ^Rule r#)))
-   :default
-   (defn rule-trace [r] (:trace r)))
+(defmacro rule-trace [r]
+  (if DIRECT `(let [r# ~r] (.-trace ^Rule r#)) `(:trace ~r)))
 
-#?(:clj
-   (definline rule-bits [r] `(let [r# ~r] (.-flags ^Rule r#)))
-   :default
-   (defn rule-bits [r] (:flags r)))
+(defmacro rule-bits [r]
+  (if DIRECT `(let [r# ~r] (.-flags ^Rule r#)) `(:flags ~r)))
 
-#?(:clj
-   (definline rule-memo-id [r] `(let [r# ~r] (.-memo-id ^Rule r#)))
-   :default
-   (defn rule-memo-id [r] (:memo-id r)))
+(defmacro rule-memo-id [r]
+  (if DIRECT `(let [r# ~r] (.-memo-id ^Rule r#)) `(:memo-id ~r)))
 
-#?(:clj
-   (definline rule-leaf? [r] `(let [r# ~r] (.-leaf ^Rule r#)))
-   :default
-   (defn rule-leaf? [r] (:leaf r)))
+(defmacro rule-leaf? [r]
+  (if DIRECT `(let [r# ~r] (.-leaf ^Rule r#)) `(:leaf ~r)))
 
-#?(:clj
-   (definline rule-gate [r] `(let [r# ~r] (.-gate ^Rule r#)))
-   :default
-   (defn rule-gate [r] (:gate r)))
+(defmacro rule-gate [r]
+  (if DIRECT `(let [r# ~r] (.-gate ^Rule r#)) `(:gate ~r)))
 
-;; JVM only: the wrapped function itself, so call and invoke skip the
-;; Rule.invoke hop, and the one-entry dispatch node cache (see node-for
-;; in the parser namespace).
-#?(:clj
-   (definline rule-fn [r] `(let [r# ~r] (.-f ^Rule r#)))
-   :default nil)
+;; True when rule r may be applied without a frame: neither the
+;; FRAMED nor the CBROOT flag is set (see invoke in the parser
+;; namespace).
+(defmacro rule-direct? [r]
+  (if DIRECT
+    `(zero? (bit-and (rule-bits ~r) FLAG-VIA-CALL))
+    `(let [flags# (:flags ~r)]
+       (and flags# (zero? (bit-and (long flags#) FLAG-VIA-CALL))))))
 
-#?(:clj
-   (definline rule-ncache [r] `(let [r# ~r] (.-ncache ^Rule r#)))
-   :default nil)
+;; The function to apply for rule r, or func when r is nil: on the JVM
+;; the function wrapped by the Rule, so call and invoke skip the
+;; Rule.invoke hop; elsewhere the rule is the function itself.
+(defmacro rule-fn [r func]
+  (if DIRECT `(let [r# ~r] (if r# (.-f ^Rule r#) ~func)) func))
+
+;; JVM only: the one-entry dispatch node cache (see node-for in the
+;; parser namespace).
+(defmacro rule-ncache [r]
+  `(let [r# ~r] (.-ncache ^Rule r#)))
 
 ;; Mark a rule as a leaf matcher, or attach a lookahead gate (see
 ;; leaf* and gate* in the parser namespace).
 (defn leaf-rule [f]
-  #?(:clj (let [^Rule r f]
+  #?(:bb (vary-meta f assoc :leaf true)
+     :clj (let [^Rule r f]
             (Rule. (.-f r) (.-trace r) (.-name r) (.-flags r)
                    (.-memo-id r) true (.-gate r) (object-array 1)))
      :default (vary-meta f assoc :leaf true)))
 
 (defn gate-rule [f pred]
-  #?(:clj (let [^Rule r f]
+  #?(:bb (vary-meta f assoc :gate pred)
+     :clj (let [^Rule r f]
             (Rule. (.-f r) (.-trace r) (.-name r) (.-flags r)
                    (.-memo-id r) (.-leaf r) pred (object-array 1)))
      :default (vary-meta f assoc :gate pred)))

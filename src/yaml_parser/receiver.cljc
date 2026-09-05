@@ -145,8 +145,7 @@
   (let [top (r-get receiver :ctop)]
     (when top
       (let [stack (r-get receiver :cache)]
-        (if #?(:clj (pos? (.count ^clojure.lang.Counted stack))
-               :default (pos? (count stack)))
+        (if (pos? (vcount stack))
           (do (r-set! receiver :ctop (peek stack))
               (r-set! receiver :cache (pop stack)))
           (r-set! receiver :ctop nil))))

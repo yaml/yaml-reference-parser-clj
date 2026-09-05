@@ -11,13 +11,13 @@
 ;; Input string access. On the JVM these inline to direct String calls
 ;; (no RT.nth type dispatch, no reflective codePointAt); elsewhere they
 ;; are the portable nth forms they replace.
-#?(:clj (definline char-at [s i]
-          `(.charAt ~(vary-meta s assoc :tag (quote String)) (int ~i)))
+#?(:clj (defmacro char-at [s i]
+          `(.charAt ~(vary-meta s assoc :tag 'String) (int ~i)))
    :glj (defn char-at [s i] (nth s i))
    :lg (defn char-at [s i] (nth s i)))
 
-#?(:clj (definline cp-at [s i]
-          `(Character/codePointAt ~(vary-meta s assoc :tag (quote String))
+#?(:clj (defmacro cp-at [s i]
+          `(Character/codePointAt ~(vary-meta s assoc :tag 'String)
                                   (int ~i)))
    :glj (defn cp-at [s i] (int (nth s i)))
    :lg (defn cp-at [s i] (int (nth s i))))
@@ -265,7 +265,8 @@
 ;; so concurrent parses sharing a rule value only ever see a
 ;; consistent pair.
 (defn- node-for [parser r curr ^long flags]
-  #?(:clj
+  #?(:bb (frame-node parser (sf-get curr :node) (rule-trace r) flags)
+     :clj
      (let [key (if (pos? (bit-and flags FLAG-ANCHOR))
                  (when (pos? (bit-and flags FLAG-CBROOT))
                    (p-get parser :cb-roots))
@@ -476,9 +477,10 @@
            (FAIL (str "Bad call type '" (typeof* func) "' for '" func "'")))
 
          (let [r (rule-of func)
-               func #?(:clj (if r (rule-fn r) func) :default func)
+               func (rule-fn r func)
                trace (if r (rule-trace r) (str func))
-               flags #?(:clj (if r (rule-bits r) (rule-flags trace))
+               flags #?(:bb (long (or (:flags r) (rule-flags trace)))
+                        :clj (if r (rule-bits r) (rule-flags trace))
                         :default (long (or (:flags r)
                                            (rule-flags trace))))
                curr (state-curr parser)
@@ -505,8 +507,7 @@
                ;; the common arities are applied directly so no
                ;; argument vector is built per call.
                nargs (if fvec
-                       #?(:clj (long (.count ^clojure.lang.Counted fvec))
-                          :default (long (count fvec)))
+                       (long (vcount fvec))
                        1)
                gate (when r (rule-gate r))
                bool-type? (or (identical? type "boolean")
@@ -669,11 +670,7 @@
         r (rule-of func)]
     (if (and FAST
              r
-             #?(:clj (zero? (bit-and (rule-bits r) FLAG-VIA-CALL))
-                :default (let [flags (rule-bits r)]
-                           (and flags
-                                (zero? (bit-and (long flags)
-                                                FLAG-VIA-CALL)))))
+             (rule-direct? r)
              (let [top (p-get parser :state)]
                (or (nil? top) (sf-get top :direct))))
       ;; A rule function returns either its value or the combinator
@@ -688,10 +685,9 @@
         (let [gate (rule-gate r)]
           (if (and gate (not (gate parser)))
             false
-            (let [func #?(:clj (rule-fn r) :default func)
+            (let [func (rule-fn r func)
                   v (if fvec
-                      (case #?(:clj (long (.count ^clojure.lang.Counted fvec))
-                               :default (count fvec))
+                      (case (long (vcount fvec))
                         2 (func parser (call-arg parser (nth fvec 1)))
                         3 (func parser
                                 (call-arg parser (nth fvec 1))
@@ -704,13 +700,7 @@
                       func (if fvec (nth fvec 0) v)
                       r (rule-of func)]
                   (if (and r
-                           #?(:clj (zero? (bit-and (rule-bits r)
-                                                   FLAG-VIA-CALL))
-                              :default (let [flags (rule-bits r)]
-                                         (and flags
-                                              (zero?
-                                               (bit-and (long flags)
-                                                        FLAG-VIA-CALL))))))
+                           (rule-direct? r))
                     (recur fvec func r)
                     (call parser v type)))
                 v)))))
@@ -1048,7 +1038,7 @@
 ;; content).
 (defn plain-first [parser fr safe]
   (let [fr (range-table fr)
-        fn* (rng-count fr)
+        frn (rng-count fr)
         safe (range-table safe)
         sn (rng-count safe)]
     (leaf*
@@ -1060,7 +1050,7 @@
                  pos (long (p-get p :pos))
                  cp (cp-at input pos)]
              (cond
-               (in-ranges? cp fr fn*)
+               (in-ranges? cp fr frn)
                (do (p-set! p :pos (+ pos #?(:clj (Character/charCount cp)
                                             :glj 1
                                             :lg 1)))
