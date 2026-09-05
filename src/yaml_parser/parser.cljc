@@ -22,6 +22,14 @@
    :glj (defn cp-at [s i] (int (nth s i)))
    :lg (defn cp-at [s i] (int (nth s i))))
 
+;; Indexable input for char-at and cp-at: the input string itself on
+;; :clj and :lg, and on :glj the vector of chars built once per parse
+;; (Glojure strings are UTF-8 Go strings, so nth on them is O(n)).
+(defn- input* [parser]
+  #?(:clj @(:input parser)
+     :glj @(:chars parser)
+     :lg @(:input parser)))
+
 ;; TRACE flag from environment
 (def TRACE
   #?(:clj (Boolean/parseBoolean (or (env "TRACE") "false"))
@@ -32,9 +40,7 @@
 ;; (memo hits skip subtree execution, which would change trace output)
 ;; and via YAML_PARSER_NO_MEMO=1 (A/B escape hatch).
 (def MEMO
-  #?(:clj (and (not TRACE) (nil? (env "YAML_PARSER_NO_MEMO")))
-     :glj false
-     :lg (and (not TRACE) (nil? (env "YAML_PARSER_NO_MEMO")))))
+  (and (not TRACE) (nil? (env "YAML_PARSER_NO_MEMO"))))
 
 ;; Fast paths in call skip per-frame bookkeeping (state frame, receive
 ;; dispatch, memo gate) for calls whose dispatch node is nil, i.e.
@@ -50,9 +56,7 @@
 ;; match. Disabled under TRACE (pruned subtrees would change trace
 ;; output) and via YAML_PARSER_NO_GATE=1 (A/B escape hatch).
 (def GATE
-  #?(:clj (and (not TRACE) (nil? (env "YAML_PARSER_NO_GATE")))
-     :glj false
-     :lg (and (not TRACE) (nil? (env "YAML_PARSER_NO_GATE")))))
+  (and (not TRACE) (nil? (env "YAML_PARSER_NO_GATE"))))
 
 ;; Parse state frame. :node is the frame's precomputed receiver
 ;; dispatch node (see build-cb-roots/frame-node); :full marks subtrees
@@ -92,7 +96,7 @@
   #?(:clj (java.util.HashMap.) :glj {} :lg {}))
 
 #?(:clj
-   (defrecord Parser [receiver input pos end state memo
+   (defrecord Parser [receiver input chars pos end state memo
                       cb-roots cb-roots-all cb-roots-base cb-chains
                       trace-num trace-line trace-on trace-off trace-info]))
 
@@ -101,6 +105,7 @@
 (defn make-parser [receiver]
   (let [fields {:receiver (volatile! receiver)
                 :input (volatile! "")
+                :chars (volatile! nil)
                 :pos (volatile! 0)
                 :end (volatile! 0)
                 :state (volatile! [])
@@ -386,11 +391,8 @@
          (when-not (fn? func)
            (FAIL (str "Bad call type '" (typeof* func) "' for '" func "'")))
 
-         (let [fmeta #?(:clj (meta func) :glj nil :lg (meta func))
-               trace (or #?(:clj (:trace fmeta)
-                           :glj (func-name func)
-                           :lg (:trace fmeta))
-                         (str func))
+         (let [fmeta (meta func)
+               trace (or (:trace fmeta) (str func))
                flags (long (or (:flags fmeta) (rule-flags trace)))
                curr (state-curr parser)
                node (frame-node parser (:node curr) trace flags)
@@ -497,15 +499,19 @@
                                 (nil? (some-> (:callback receiver) deref)))
                      c1 (if memo? (memo-arg-code a1) 0)
                      c2 (if memo? (memo-arg-code a2) 0)
-                     memo? (and memo? (< nargs 4) (>= c1 0) (>= c2 0)
+                     ;; A missing memo id (a build whose runtime drops
+                     ;; function metadata) disables memoization for the
+                     ;; call rather than packing a nil key.
+                     memo-id (when memo?
+                               (or (:memo-id fmeta)
+                                   (get memo-rule-ids trace)))
+                     memo? (and memo? memo-id
+                                (< nargs 4) (>= c1 0) (>= c2 0)
                                 (< (long pos) 268435456))
                      top? (when memo? (empty? @(:cache receiver)))
                      key (when memo?
                            (bit-or
-                            (memo-key pos
-                                      (or (:memo-id fmeta)
-                                          (get memo-rule-ids trace))
-                                      c1 c2)
+                            (memo-key pos memo-id c1 c2)
                             (if top? (bit-shift-left 1 59) 0)
                             (if (:doc (state-curr parser))
                               (bit-shift-left 1 60)
@@ -568,9 +574,7 @@
   ([parser f type]
   (let [fvec (when (vector? f) f)
         func (if fvec (nth fvec 0) f)
-        fmeta #?(:clj (when (fn? func) (meta func))
-                 :glj nil
-                 :lg (when (fn? func) (meta func)))
+        fmeta (when (fn? func) (meta func))
         flags (:flags fmeta)]
     (if (and FAST
              flags
@@ -601,7 +605,7 @@
 ;; Special functions - internal versions
 (defn start-of-line* [parser]
   (let [pos @(:pos parser)
-        input @(:input parser)]
+        input (input* parser)]
     (or (= pos 0)
         (>= pos @(:end parser))
         (= (char-at input (dec pos)) \newline))))
@@ -609,21 +613,23 @@
 (defn end-of-stream* [parser]
   (>= @(:pos parser) @(:end parser)))
 
-#?(:clj
+#?(:lg nil
+   :default
    (defn- doc-end-marker?
      "True when input at pos starts with --- or ... followed by
      whitespace or end of input. Equivalent to the regex
      ^(?:---|\\.\\.\\.)((?=\\s)|$) without the per-call pattern
-     compile and full-suffix substring."
-     [^String input pos]
-     (let [len (.length input)]
+     compile and full-suffix substring. input is the indexable input
+     (see input*)."
+     [input pos]
+     (let [len #?(:clj (.length ^String input) :glj (count input))]
        (and (<= (+ pos 3) len)
-            (let [c (.charAt input pos)]
+            (let [c (char-at input pos)]
               (and (or (= c \-) (= c \.))
-                   (= c (.charAt input (inc pos)))
-                   (= c (.charAt input (+ pos 2)))))
+                   (= c (char-at input (inc pos)))
+                   (= c (char-at input (+ pos 2)))))
             (or (= (+ pos 3) len)
-                (let [c (.charAt input (+ pos 3))]
+                (let [c (char-at input (+ pos 3))]
                   ;; Java \s is [ \t\n\x0B\f\r]
                   (or (= c \space) (= c \tab) (= c \newline)
                       (= c \return) (= c \formfeed)
@@ -633,13 +639,8 @@
   (or (end-of-stream* parser)
       (and (:doc (state-curr parser))
            (start-of-line* parser)
-           #?(:clj (doc-end-marker? @(:input parser) @(:pos parser))
-              :glj (let [remaining (subs @(:input parser) @(:pos parser))
-                         prefix (re-find #"^(?:---|\.\.\.)" remaining)]
-                     (when prefix
-                       (let [after (subs remaining (count prefix))]
-                         (or (empty? after)
-                             (re-find #"^\s" after)))))
+           #?(:clj (doc-end-marker? (input* parser) @(:pos parser))
+              :glj (doc-end-marker? (input* parser) @(:pos parser))
               :lg (let [remaining (subs @(:input parser) @(:pos parser))
                         prefix (re-find #"^(?:---|\.\.\.)" remaining)]
                     (when prefix
@@ -666,7 +667,7 @@
 (defn ahead? [parser ranges]
   (if GATE
     (when-not (the-end parser)
-      (let [cp (cp-at @(:input parser) @(:pos parser))
+      (let [cp (cp-at (input* parser) @(:pos parser))
             n (count ranges)]
         (loop [i 0]
           (when (< i n)
@@ -690,7 +691,7 @@
 ;; real character). With GATE off it always answers true.
 (defn ahead-skip? [parser ranges]
   (if GATE
-    (let [input @(:input parser)
+    (let [input (input* parser)
           end (long @(:end parser))
           n (count ranges)]
       (loop [i (long @(:pos parser))]
@@ -726,7 +727,7 @@
 ;; off it always answers true.
 (defn ahead-inline? [parser ranges]
   (if GATE
-    (let [input @(:input parser)
+    (let [input (input* parser)
           end (long @(:end parser))
           pos (long @(:pos parser))
           n (count ranges)]
@@ -776,18 +777,14 @@
 ;; make no nested calls, and are eligible for call's leaf fast path.
 ;; Public because the generated grammar marks fused class rules too.
 (defn leaf* [f]
-  #?(:clj (vary-meta f assoc :leaf true)
-     :glj f
-     :lg (vary-meta f assoc :leaf true)))
+  (vary-meta f assoc :leaf true))
 
 ;; Mark a rule with a lookahead gate predicate (see GATE-FIRST and
 ;; friends in util/generate-yaml-grammar). call and invoke run it
 ;; before doing any per-call work; the generated body keeps its own
 ;; copy of the gate for the targets without function metadata.
 (defn gate* [f pred]
-  #?(:clj (vary-meta f assoc :gate pred)
-     :glj f
-     :lg (vary-meta f assoc :gate pred)))
+  (vary-meta f assoc :gate pred))
 
 ;; Fused nb-ns-plain-in-line(c) scanner: ( s-white* ns-plain-char(c) )*
 ;; as one leaf matcher. safe is the context's ns-plain-safe class,
@@ -813,7 +810,7 @@
     (leaf*
      (name* "plain+"
        (fn plain-in-line-fn [p]
-         (let [input @(:input p)
+         (let [input (input* p)
                end (long @(:end p))
                doc (:doc (state-curr p))]
            (loop [pos (long @(:pos p))]
@@ -829,8 +826,7 @@
                                   (or (zero? q)
                                       (= (char-at input (dec q)) \newline))
                                   #?(:clj (doc-end-marker? input q)
-                                     :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
-                                                   (subs input q))
+                                     :glj (doc-end-marker? input q)
                                      :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
                                                   (subs input q)))))
                        0
@@ -879,7 +875,7 @@
     (leaf*
      (name* "squo+"
        (fn squo-scan-fn [p]
-         (let [input @(:input p)
+         (let [input (input* p)
                end (long @(:end p))
                doc (:doc (state-curr p))
                finish (fn [cur commit]
@@ -892,8 +888,7 @@
                           (or (zero? cur)
                               (= (char-at input (dec cur)) \newline))
                           #?(:clj (doc-end-marker? input cur)
-                             :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
-                                           (subs input cur))
+                             :glj (doc-end-marker? input cur)
                              :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
                                           (subs input cur)))))
                (finish cur commit)
@@ -954,7 +949,7 @@
     (leaf*
      (name* "dquo+"
        (fn dquo-scan-fn [p]
-         (let [input @(:input p)
+         (let [input (input* p)
                end (long @(:end p))
                doc (:doc (state-curr p))
                finish (fn [cur commit]
@@ -967,8 +962,7 @@
                           (or (zero? cur)
                               (= (char-at input (dec cur)) \newline))
                           #?(:clj (doc-end-marker? input cur)
-                             :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
-                                           (subs input cur))
+                             :glj (doc-end-marker? input cur)
                              :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
                                           (subs input cur)))))
                (finish cur commit)
@@ -1021,7 +1015,7 @@
    (name* "indent-cmp"
      (fn indent-cmp-fn [p]
        (when consume
-         (let [input @(:input p)
+         (let [input (input* p)
                end (long @(:end p))]
            (loop [i (long @(:pos p))]
              (if (and (< i end) (= (char-at input i) \space))
@@ -1035,7 +1029,7 @@
   (leaf*
    (name* "sep+"
      (fn sep-in-line-fn [p]
-       (let [input @(:input p)
+       (let [input (input* p)
              end (long @(:end p))
              pos (long @(:pos p))
              w (loop [i pos]
@@ -1079,8 +1073,7 @@
                marker? (fn [pos]
                          (and doc (line-start? pos)
                               #?(:clj (doc-end-marker? input pos)
-                                 :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
-                                               (subs input pos))
+                                 :glj (doc-end-marker? input pos)
                                  :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
                                               (subs input pos)))))
                ;; s-separate-in-line: whites+ (guarded by the marker
@@ -1153,7 +1146,7 @@
     (leaf*
      (name* "comments+"
        (fn comments-scan-fn [p]
-         (when-let [r (comments* @(:input p) @(:end p)
+         (when-let [r (comments* (input* p) @(:end p)
                                  (:doc (state-curr p))
                                  nb-ranges nn @(:pos p))]
            (vreset! (:pos p) r)
@@ -1179,7 +1172,7 @@
     (leaf*
      (name* "sep-lines"
        (fn sep-lines-fn [p]
-         (let [input @(:input p)
+         (let [input (input* p)
                end (long @(:end p))
                pos0 (long @(:pos p))
                white-run (fn [pos]
@@ -1223,12 +1216,12 @@
    (name* "brk"
      (fn brk-fn [p]
        (when-not (the-end p)
-         (let [c (nth @(:input p) @(:pos p))]
+         (let [c (char-at (input* p) @(:pos p))]
            (cond
              (= c \return)
              (do (vswap! (:pos p) inc)
                  (when (and (not (the-end p))
-                            (= (nth @(:input p) @(:pos p)) \newline))
+                            (= (char-at (input* p) @(:pos p)) \newline))
                    (vswap! (:pos p) inc))
                  true)
 
@@ -1249,7 +1242,10 @@
                (name* trace
                  (fn chr-fn [p]
                    (when-not (the-end p)
-                     (when (= (nth @(:input p) @(:pos p)) c)
+                     (when (= (char-at (input* p) @(:pos p))
+                              #?(:clj (.charValue ^Character c)
+                                 :glj c
+                                 :lg c))
                        (vswap! (:pos p) inc)
                        true)))
                  trace))]
@@ -1271,7 +1267,7 @@
                (name* trace
                  (fn rng-fn [p]
                    (when-not (the-end p)
-                     (let [input @(:input p)
+                     (let [input (input* p)
                            pos @(:pos p)
                            cp (cp-at input pos)]
                        (when (and (>= cp lo) (<= cp hi))
@@ -1301,7 +1297,7 @@
     (leaf*
      (name* trace
        (fn chars-rep-fn [p]
-         (let [input @(:input p)
+         (let [input (input* p)
                end (long @(:end p))
                pos0 (long @(:pos p))
                doc (:doc (state-curr p))]
@@ -1313,8 +1309,7 @@
                           (or (zero? pos)
                               (= (char-at input (dec pos)) \newline))
                           #?(:clj (doc-end-marker? input pos)
-                             :glj (re-find #"^(?:---|\.\.\.)(\s|$)"
-                                           (subs input pos))
+                             :glj (doc-end-marker? input pos)
                              :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
                                           (subs input pos)))))
                (do (vreset! (:pos p) pos)
@@ -1351,7 +1346,7 @@
      (name* "chars"
        (fn chars-fn [p]
          (when-not (the-end p)
-           (let [input @(:input p)
+           (let [input (input* p)
                  pos @(:pos p)
                  cp (cp-at input pos)]
              (loop [i 0]
@@ -1696,7 +1691,7 @@
   [parser n]
   (when COUNT (count! :auto-detect-indent))
   (let [pos (long @(:pos parser))
-        ^String input @(:input parser)
+        ^String input (input* parser)
         len #?(:clj (.length input)
                :glj (count input)
                :lg (count input))
@@ -1751,7 +1746,7 @@
   ([parser] (auto-detect parser (:m (state-curr parser))))
   ([parser n]
    (when COUNT (count! :auto-detect))
-   (let [^String input @(:input parser)
+   (let [^String input (input* parser)
          pos (long @(:pos parser))
          len #?(:clj (.length input)
                 :glj (count input)
@@ -1834,6 +1829,7 @@
                 input
                 (str input "\n"))]
     (vreset! (:input parser) input)
+    #?(:glj (vreset! (:chars parser) (vec input)))
     (vreset! (:end parser) (count input))
     (vreset! (:pos parser) 0)
     (vreset! (:state parser) [])

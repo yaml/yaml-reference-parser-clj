@@ -148,46 +148,23 @@
     (= trace "l_bare_document") (bit-or FLAG-DOC)
     (contains? callback-rules trace) (bit-or FLAG-CBROOT)))
 
-;; Sentinel keyword used to retrieve the name from a name*-wrapped function.
-;; Only needed for Gloat (JVM uses metadata instead).
-#?(:glj (def GET-NAME-SENTINEL :yamlstar/get-name))
-
-;; Look up the trace name of a function.
-;; On JVM: reads :trace from function metadata (set by with-meta in name*).
-;; On Glojure: calls the function with GET-NAME-SENTINEL (since (meta f) = nil).
-;; On let-go: reads function metadata, like the JVM.
+;; Look up the trace name of a function: the :trace key that name*
+;; puts in the function metadata (Glojure attaches metadata to compiled
+;; single-arity fns through a lang.MetaFn wrapper).
 (defn func-name [f]
   (when (fn? f)
-    #?(:clj (:trace (meta f))
-       :glj (try
-              (let [result (f GET-NAME-SENTINEL)]
-                (when (string? result) result))
-              (catch go/any _ nil))
-       :lg (:trace (meta f)))))
+    (:trace (meta f))))
 
-;; Creates a named function.
-;; On JVM: wraps func with metadata {:trace trace :name name}.
-;; On Glojure: returns a multi-arity closure; called with GET-NAME-SENTINEL
-;; returns trace. On let-go: attaches metadata, like the JVM.
+;; Creates a named function by attaching the trace name plus the
+;; precomputed rule flags and memo id as metadata, so call and invoke
+;; read everything they need from one (meta f) lookup.
 (defn name* [name func trace]
   (when COUNT (count! :name*))
-  #?(:clj (let [t (or trace name)]
-            (with-meta func {:trace t
-                             :name name
-                             :flags (rule-flags t)
-                             :memo-id (get memo-rule-ids t)}))
-     :glj (let [the-trace (or trace name)]
-            (fn
-              ([a] (if (= a GET-NAME-SENTINEL)
-                     the-trace
-                     (func a)))
-              ([a b] (func a b))
-              ([a b c] (func a b c))))
-     :lg (let [t (or trace name)]
-            (with-meta func {:trace t
-                             :name name
-                             :flags (rule-flags t)
-                             :memo-id (get memo-rule-ids t)}))))
+  (let [t (or trace name)]
+    (with-meta func {:trace t
+                     :name name
+                     :flags (rule-flags t)
+                     :memo-id (get memo-rule-ids t)})))
 
 ;; Unicode helpers
 (defn from-code-point [cp]
