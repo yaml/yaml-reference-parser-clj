@@ -230,7 +230,14 @@
      (defmacro r-set! [receiver field val]
        (vol-set-form `Receiver receiver field val))
      (defmacro r-swap! [receiver field f & args]
-       (vol-swap-form `Receiver receiver field f args)))
+       (vol-swap-form `Receiver receiver field f args))
+     ;; Field read of a parser StateFrame record (defined in the
+     ;; parser namespace, so the hint names the class directly).
+     (defmacro sf-get [frame field]
+       (let [f (with-meta (gensym "f")
+                 {:tag 'yaml_parser.parser.StateFrame})]
+         `(let [~f ~frame]
+            (~(symbol (str ".-" (name field))) ~f)))))
    :default
    (do
      (defmacro p-get [parser field] `(deref (~field ~parser)))
@@ -241,7 +248,8 @@
      (defmacro r-set! [receiver field val]
        `(vreset! (~field ~receiver) ~val))
      (defmacro r-swap! [receiver field f & args]
-       `(vswap! (~field ~receiver) ~f ~@args))))
+       `(vswap! (~field ~receiver) ~f ~@args))
+     (defmacro sf-get [frame field] `(~field ~frame))))
 
 (defn name* [name func trace]
   (when COUNT (count! :name*))

@@ -430,13 +430,18 @@
      (cache-drop receiver))
 
    ;; Plain scalar
+   ;; Both folding regexes need a line feed to match, so single-line
+   ;; scalars (the common case) skip them.
    "got__ns_plain"
    (fn [receiver o]
-     (let [text (-> (:text o)
-                    (str/replace #"(?:[ \t]*\r?\n[ \t]*)" "\n")
-                    (str/replace #"(\n)(\n*)"
-                                 (fn [[_ n1 n2]]
-                                   (if (pos? (count n2)) n2 " "))))]
+     (let [raw (:text o)
+           text (if (str/includes? raw "\n")
+                  (-> raw
+                      (str/replace #"(?:[ \t]*\r?\n[ \t]*)" "\n")
+                      (str/replace #"(\n)(\n*)"
+                                   (fn [[_ n1 n2]]
+                                     (if (pos? (count n2)) n2 " "))))
+                  raw)]
        (add-event receiver (scalar-event "plain" text))))
 
    ;; Single-quoted scalar

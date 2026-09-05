@@ -92,10 +92,14 @@
 ;; Frames form a linked stack through :parent (nil at the bottom); the
 ;; parser's :state holds the top frame or nil when the stack is empty,
 ;; so a push or pop is one allocation with no vector copying.
+;; :direct is precomputed at push time: true when the frame's dispatch
+;; node is not extensible and the frame is not :full, which is the
+;; condition under which invoke may apply a rule without a frame.
 #?(:clj
-   (defrecord StateFrame [name node doc lvl beg end m t full parent])
+   (defrecord StateFrame [name node doc lvl beg end m t full parent
+                          direct])
    :default
-   (defn ->StateFrame [name node doc lvl beg end m t full parent]
+   (defn ->StateFrame [name node doc lvl beg end m t full parent direct]
      {:name name
       :node node
       :doc doc
@@ -105,11 +109,12 @@
       :m m
       :t t
       :full full
-      :parent parent}))
+      :parent parent
+      :direct direct}))
 
 ;; Default state when stack is empty
 (def default-state
-  (->StateFrame nil nil false 0 0 nil nil nil false nil))
+  (->StateFrame nil nil false 0 0 nil nil nil false nil true))
 
 ;; Packrat memo table (see memo-key below).
 (defn- new-memo []
@@ -267,27 +272,29 @@
   ([parser name node flags]
    (let [parent (p-get parser :state)
          curr (or parent default-state)
-         flags (long flags)]
+         flags (long flags)
+         full (cond
+                (pos? (bit-and flags FLAG-FULL-CLEAR)) false
+                (pos? (bit-and flags FLAG-FULL-ROOT)) true
+                :else (sf-get curr :full))]
      (p-set! parser :state
              (->StateFrame name
                            node
                            (if (pos? (bit-and flags FLAG-DOC))
                              true
-                             (:doc curr))
-                           (inc (long (:lvl curr)))
+                             (sf-get curr :doc))
+                           (inc (long (sf-get curr :lvl)))
                            (p-get parser :pos)
                            nil
-                           (:m curr)
-                           (:t curr)
-                           (cond
-                             (pos? (bit-and flags FLAG-FULL-CLEAR)) false
-                             (pos? (bit-and flags FLAG-FULL-ROOT)) true
-                             :else (:full curr))
-                           parent)))))
+                           (sf-get curr :m)
+                           (sf-get curr :t)
+                           full
+                           parent
+                           (and (not full) (not (:ext node))))))))
 
 (defn state-pop [parser]
   (let [child (p-get parser :state)
-        parent (:parent child)]
+        parent (sf-get child :parent)]
     (p-set! parser :state
             (when parent
               (assoc parent
@@ -338,6 +345,16 @@
   {"block-in" 1 "block-out" 2 "block-key" 3
    "flow-in" 4 "flow-out" 5 "flow-key" 6})
 
+;; Memoization only pays for calls in the flow-key context: the
+;; implicit-key alternatives of ns_flow_pair and the block implicit
+;; key re-parse the same flow node at the same position, and nested
+;; flow collections repeat that at every level (exponential without
+;; the memo). Measured over the yaml-test-suite inputs plus the bench
+;; files, 174 of 183 memo hits had a flow-key argument, and every hit
+;; on the deeply nested flow inputs did; block files got no hits at
+;; all, so calls in the other contexts skip the probe and the store.
+(def ^:private ^:const memo-context-id 6)
+
 (defn- memo-arg-code
   "Pack one memo rule argument into 13 bits, or -1 if it does not fit."
   ^long [a]
@@ -345,7 +362,10 @@
     (nil? a) 0
     (number? a) (let [v (+ (long a) 2)]
                   (if (< 0 v 8192) v -1))
-    :else (long (get context-ids a -1))))
+    :else (case a
+            "block-in" 1 "block-out" 2 "block-key" 3
+            "flow-in" 4 "flow-out" 5 "flow-key" 6
+            -1)))
 
 (defn- memo-key
   ^long [^long pos ^long id ^long c1 ^long c2]
@@ -429,7 +449,7 @@
                         :default (long (or (:flags r)
                                            (rule-flags trace))))
                curr (state-curr parser)
-               node (frame-node parser (:node curr) trace flags)
+               node (frame-node parser (sf-get curr :node) trace flags)
                ;; Frameless additionally requires the parent node to be
                ;; non-extensible: a skipped frame's descendants resolve
                ;; their chains against the nearest real ancestor, so
@@ -442,8 +462,7 @@
                fast (when (and FAST (nil? node))
                       (cond
                         (and r (rule-leaf? r)) :leaf
-                        (and (not (:ext (:node curr)))
-                             (not (:full curr))
+                        (and (sf-get curr :direct)
                              (zero? (bit-and flags FLAG-FRAMED)))
                         :frameless
                         :else nil))
@@ -451,7 +470,8 @@
                ;; the common arities are applied directly so no
                ;; argument vector is built per call.
                nargs (long (if fvec (count fvec) 1))
-               gate (when r (rule-gate r))]
+               gate (when r (rule-gate r))
+               bool-type? (= type "boolean")]
            (if (and gate
                     (not (gate parser))
                     ;; A failed gate skips the frame and the memo probe
@@ -480,7 +500,7 @@
              ;; state-pop would have written, because the p/match scan
              ;; there depends on it; nothing reads them elsewhere.
              :leaf
-             (if (:full curr)
+             (if (sf-get curr :full)
                (let [pos0 (p-get parser :pos)
                      value (func parser)]
                  (when-let [top (p-get parser :state)]
@@ -520,11 +540,14 @@
                      pos (p-get parser :pos)
                      receiver (when MEMO (p-get parser :receiver))
                      memo? (and MEMO
-                                (= type "boolean")
+                                bool-type?
                                 (pos? (bit-and flags FLAG-MEMO))
                                 (nil? (some-> (:callback receiver) deref)))
                      c1 (if memo? (memo-arg-code a1) 0)
                      c2 (if memo? (memo-arg-code a2) 0)
+                     memo? (and memo?
+                                (or (== c1 memo-context-id)
+                                    (== c2 memo-context-id)))
                      ;; A missing memo id (a build whose runtime drops
                      ;; function metadata) disables memoization for the
                      ;; call rather than packing a nil key.
@@ -539,7 +562,7 @@
                            (bit-or
                             (memo-key pos memo-id c1 c2)
                             (if top? (bit-shift-left 1 59) 0)
-                            (if (:doc (state-curr parser))
+                            (if (sf-get (state-curr parser) :doc)
                               (bit-shift-left 1 60)
                               0)))
                      entry-vols (when memo? (memo-vols receiver))
@@ -547,7 +570,9 @@
                            (let [h (memo-get parser key)]
                              (when (and h (= (:entry-vols h) entry-vols))
                                h)))
-                     _ (when (and COUNT hit) (count! :path/memo-hit))
+                     _ (when (and COUNT hit)
+                          (count! :path/memo-hit)
+                          (count! (str "hit/" trace "/" a1 "/" a2)))
                      value
                      (if hit
                        (memo-replay! parser receiver top? hit)
@@ -566,7 +591,7 @@
                          (check-type! trace type value)
 
                          ;; Handle result
-                         (when (= type "boolean")
+                         (when bool-type?
                            (if value
                              (receive parser node :got pos)
                              (receive parser node :not pos)))
@@ -609,9 +634,14 @@
                            (and flags
                                 (zero? (bit-and (long flags)
                                                 FLAG-VIA-CALL)))))
-             (let [curr (state-curr parser)]
-               (and (not (:ext (:node curr))) (not (:full curr)))))
-      (do
+             (let [top (p-get parser :state)]
+               (or (nil? top) (sf-get top :direct))))
+      ;; A rule function returns either its value or the combinator
+      ;; tree to run (a constructor); the loop applies trees until a
+      ;; value comes back. The frame condition checked above holds
+      ;; for every iteration (rule functions leave the frame stack
+      ;; as they found it), so only the tree's own flags are checked.
+      (loop [fvec fvec func func r r]
         (when COUNT
           (count! (rule-trace r))
           (count! :path/direct))
@@ -628,7 +658,19 @@
                                    (rule-trace r) "'")))
                       (func parser))]
               (if (or (fn? v) (vector? v))
-                (invoke parser v type)
+                (let [fvec (when (vector? v) v)
+                      func (if fvec (nth fvec 0) v)
+                      r (rule-of func)]
+                  (if (and r
+                           #?(:clj (zero? (bit-and (rule-bits r)
+                                                   FLAG-VIA-CALL))
+                              :default (let [flags (rule-bits r)]
+                                         (and flags
+                                              (zero?
+                                               (bit-and (long flags)
+                                                        FLAG-VIA-CALL))))))
+                    (recur fvec func r)
+                    (call parser v type)))
                 v)))))
       (call parser f type)))))
 
@@ -678,33 +720,42 @@
                         (or (empty? after)
                             (re-find #"^\s" after)))))))))
 
-;; Codepoint membership in a flat [lo0 hi0 lo1 hi1 ...] sorted range
-;; vector, shared by the gate predicates and fused scanners below.
-(defn- in-ranges? [cp ranges n]
+;; Range tables are flat [lo0 hi0 lo1 hi1 ...] sorted vectors of
+;; inclusive codepoint bounds, computed at grammar-generation time.
+;; Scanners and gates convert theirs once at construction with
+;; range-table: a long array on :clj so every bound read is an
+;; unboxed aget, the vector itself elsewhere.
+(defn range-table [v]
+  #?(:clj (long-array v) :default (vec v)))
+
+(defn- rng-at ^long [r ^long i]
+  #?(:clj (aget ^longs r i) :default (nth r i)))
+
+(defn- rng-count ^long [r]
+  #?(:clj (alength ^longs r) :default (count r)))
+
+;; Codepoint membership in a range table, shared by the gate
+;; predicates and fused scanners below.
+(defn- in-ranges? [^long cp r ^long n]
   (loop [i 0]
     (if (< i n)
-      (if (< cp (nth ranges i))
+      (if (< cp (rng-at r i))
         false
-        (or (<= cp (nth ranges (inc i)))
+        (or (<= cp (rng-at r (+ i 1)))
             (recur (+ i 2))))
       false)))
 
 ;; Lookahead-gate predicate: true when the next codepoint falls in
-;; ranges (flat [lo0 hi0 lo1 hi1 ...] like chars) and the-end does not
-;; hold. With GATE off it always answers true, so gated rules behave
-;; exactly as ungated ones. Not a combinator: called directly by
-;; generated rule bodies, consumes nothing, fires no callbacks.
-(defn ahead? [parser ranges]
+;; the range table r (built once per rule with range-table) and
+;; the-end does not hold. With GATE off it always answers true, so
+;; gated rules behave exactly as ungated ones. Not a combinator:
+;; called directly by generated rule bodies, consumes nothing, fires
+;; no callbacks.
+(defn ahead? [parser r]
   (if GATE
     (when-not (the-end parser)
-      (let [cp (cp-at (input* parser) (p-get parser :pos))
-            n (count ranges)]
-        (loop [i 0]
-          (when (< i n)
-            (if (< cp (nth ranges i))
-              nil
-              (or (<= cp (nth ranges (inc i)))
-                  (recur (+ i 2))))))))
+      (in-ranges? (cp-at (input* parser) (p-get parser :pos))
+                  r (rng-count r)))
     true))
 
 ;; Skip-ahead lookahead gate: true when the first content codepoint
@@ -719,11 +770,11 @@
 ;; markers, badly placed '#'), it errs toward true and the subtree
 ;; fails normally. False at end of input (the gated rules all need a
 ;; real character). With GATE off it always answers true.
-(defn ahead-skip? [parser ranges]
+(defn ahead-skip? [parser r]
   (if GATE
     (let [input (input* parser)
           end (long (p-get parser :end))
-          n (count ranges)]
+          n (rng-count r)]
       (loop [i (long (p-get parser :pos))]
         (if (>= i end)
           false
@@ -741,8 +792,7 @@
                                j))))
 
               :else
-              (in-ranges? (cp-at input i)
-                          ranges n))))))
+              (in-ranges? (cp-at input i) r n))))))
     true))
 
 ;; In-line lookahead gate: true at a line start, or when the next
@@ -755,12 +805,12 @@
 ;; rejecting it never blocks a would-succeed parse. False at end of
 ;; input (the gated rule needs real collection content). With GATE
 ;; off it always answers true.
-(defn ahead-inline? [parser ranges]
+(defn ahead-inline? [parser r]
   (if GATE
     (let [input (input* parser)
           end (long (p-get parser :end))
           pos (long (p-get parser :pos))
-          n (count ranges)]
+          n (rng-count r)]
       (or (zero? pos)
           (= (char-at input (dec pos)) \newline)
           (loop [i pos]
@@ -769,8 +819,75 @@
               (let [ch (char-at input i)]
                 (if (or (= ch \space) (= ch \tab))
                   (recur (inc i))
-                  (in-ranges? (cp-at input i)
-                              ranges n)))))))
+                  (in-ranges? (cp-at input i) r n)))))))
+    true))
+
+;; Continuation gate for s-ns-plain-next-line(n,c), called with the
+;; rule's n and the ns-char range table. The rule can only match when
+;; the rest of the current line is blanks followed by a line break
+;; (s-flow-folded starts with an optional in-line separation and a
+;; b-break) and the first line after any run of blank lines has at
+;; least n leading spaces (s-flow-line-prefix needs s-indent(n)) and
+;; then, after in-line whites, a ns-char (ns-plain-char(c) is a
+;; subset of ns-char: the '#' alternative needs a preceding ns-char,
+;; impossible right after the prefix). A line with fewer than n
+;; leading spaces and any non-blank content fails both l-empty and
+;; s-flow-line-prefix, so the rule fails there too. Where the check
+;; is looser than the rule (indicators, document markers, tabs in
+;; the indent, the-end) it answers true and the subtree fails
+;; normally. No receiver callback can fire in that subtree outside
+;; scalar mode (the l-empty, ns-char and s-white callbacks are
+;; scalar-mode-only, see receiver.cljc, and plain scalars never sit
+;; inside block scalar content), so skipping it loses no event.
+;; With GATE off it always answers true.
+(defn plain-next-line? [parser n r]
+  (if GATE
+    (let [input (input* parser)
+          end (long (p-get parser :end))
+          n (long n)
+          rn (rng-count r)
+          i (long (loop [i (long (p-get parser :pos))]
+                    (if (and (< i end)
+                             (let [ch (char-at input i)]
+                               (or (= ch \space) (= ch \tab))))
+                      (recur (inc i))
+                      i)))
+          j (long (if (>= i end)
+                    -1
+                    (let [ch (char-at input i)]
+                      (cond
+                        (= ch \newline) (inc i)
+                        (= ch \return)
+                        (if (and (< (inc i) end)
+                                 (= (char-at input (inc i)) \newline))
+                          (+ i 2)
+                          (inc i))
+                        :else -1))))]
+      (if (neg? j)
+        false
+        (loop [i j]
+          (let [k (long (loop [k i]
+                          (if (and (< k end) (= (char-at input k) \space))
+                            (recur (inc k))
+                            k)))
+                m (long (loop [m k]
+                          (if (and (< m end)
+                                   (let [ch (char-at input m)]
+                                     (or (= ch \space) (= ch \tab))))
+                            (recur (inc m))
+                            m)))]
+            (if (>= m end)
+              false
+              (let [ch (char-at input m)]
+                (cond
+                  (= ch \newline) (recur (inc m))
+                  (= ch \return)
+                  (recur (if (and (< (inc m) end)
+                                  (= (char-at input (inc m)) \newline))
+                           (+ m 2)
+                           (inc m)))
+                  :else (and (>= (- k i) n)
+                             (in-ranges? (cp-at input m) r rn)))))))))
     true))
 
 ;; Grammar-callable versions (return functions). The wrappers carry no
@@ -827,7 +944,11 @@
     (nil? a) 0
     (number? a) (let [v (+ (long a) 2)]
                   (if (< 0 v 1048576) v -1))
-    :else (long (get body-arg-ids a -1))))
+    :else (case a
+            "block-in" 1 "block-out" 2 "block-key" 3
+            "flow-in" 4 "flow-out" 5 "flow-key" 6
+            "strip" 7 "clip" 8 "keep" 9
+            -1)))
 
 (defn- body-key ^long [^long c1 ^long c2 ^long c3]
   (if (or (neg? c1) (neg? c2) (neg? c3))
@@ -875,6 +996,43 @@
 (defn gate* [f pred]
   (gate-rule f pred))
 
+;; Fused ns-plain-first(c) leaf (see gen-plain-first-rule in the
+;; generator): one codepoint from fr (ns-char minus c-indicator), or
+;; one of ? : - followed by a codepoint in safe (ns-plain-safe(c),
+;; looked at but not consumed). Equivalent to the spec's any/but/chk
+;; tree including the the-end guard; fusing the ns-char reference is
+;; sound for the same reason as in plain-in-line (its callback is
+;; scalar-mode-only and plain scalars never occur inside block scalar
+;; content).
+(defn plain-first [parser fr safe]
+  (let [fr (range-table fr)
+        fn* (rng-count fr)
+        safe (range-table safe)
+        sn (rng-count safe)]
+    (leaf*
+     (name* "plain-first"
+       (fn plain-first-fn [p]
+         (when-not (the-end p)
+           (let [input (input* p)
+                 end (long (p-get p :end))
+                 pos (long (p-get p :pos))
+                 cp (cp-at input pos)]
+             (cond
+               (in-ranges? cp fr fn*)
+               (do (p-set! p :pos (+ pos #?(:clj (Character/charCount cp)
+                                            :glj 1
+                                            :lg 1)))
+                   true)
+
+               (and (or (== cp 0x3F) (== cp 0x3A) (== cp 0x2D))
+                    (< (inc pos) end)
+                    (in-ranges? (cp-at input (inc pos)) safe sn))
+               (do (p-set! p :pos (inc pos))
+                   true)
+
+               :else false))))
+       "plain-first"))))
+
 ;; Fused nb-ns-plain-in-line(c) scanner: ( s-white* ns-plain-char(c) )*
 ;; as one leaf matcher. safe is the context's ns-plain-safe class,
 ;; ns-ranges the ns-char class (for the '#' lookbehind); both computed
@@ -894,8 +1052,10 @@
 ;; scalar content, so those callbacks are always pruned during this
 ;; scan.
 (defn plain-in-line [parser safe ns-ranges]
-  (let [sn (count safe)
-        nn (count ns-ranges)]
+  (let [safe (range-table safe)
+        sn (rng-count safe)
+        ns-ranges (range-table ns-ranges)
+        nn (rng-count ns-ranges)]
     (leaf*
      (name* "plain+"
        (fn plain-in-line-fn [p]
@@ -960,7 +1120,8 @@
 ;; is "'"). Always succeeds (both reps are min 0), leaving pos at the
 ;; last committed match.
 (defn squo-scan [parser ranges keep]
-  (let [n (count ranges)]
+  (let [ranges (range-table ranges)
+        n (rng-count ranges)]
     (leaf*
      (name* "squo+"
        (fn squo-scan-fn [p]
@@ -1032,9 +1193,12 @@
 ;; leaves ran theirs. Escapes count as non-white chars and commit any
 ;; pending whites. Always succeeds (both reps are min 0).
 (defn dquo-scan [parser ranges esc hex keep]
-  (let [n (count ranges)
-        en (count esc)
-        hn (count hex)]
+  (let [ranges (range-table ranges)
+        n (rng-count ranges)
+        esc (range-table esc)
+        en (rng-count esc)
+        hex (range-table hex)
+        hn (rng-count hex)]
     (leaf*
      (name* "dquo+"
        (fn dquo-scan-fn [p]
@@ -1231,7 +1395,8 @@
             pos))))))
 
 (defn comments-scan [parser nb-ranges]
-  (let [nn (count nb-ranges)]
+  (let [nb-ranges (range-table nb-ranges)
+        nn (rng-count nb-ranges)]
     (leaf*
      (name* "comments+"
        (fn comments-scan-fn [p]
@@ -1256,7 +1421,8 @@
 ;; whites can never be cut short by a marker, so no marker checks are
 ;; needed beyond the ones inside comments*.
 (defn sep-lines [parser n nb-ranges]
-  (let [nn (count nb-ranges)
+  (let [nb-ranges (range-table nb-ranges)
+        nn (rng-count nb-ranges)
         n (long n)]
     (leaf*
      (name* "sep-lines"
@@ -1382,7 +1548,15 @@
   ;; leaf mark is inert exactly when the callback needs the frame.
   ([parser min max ranges] (chars-rep parser min max ranges "chars+"))
   ([parser min max ranges trace]
-   (let [n (count ranges)]
+   (let [ranges (range-table ranges)
+         n (rng-count ranges)
+         min (long min)
+         ;; nil max is unbounded: limit -1 is never reached by cnt.
+         ;; A negative max stops the scan at once like the original
+         ;; (and max (>= cnt max)) test did.
+         limit (long (cond (nil? max) -1
+                           (neg? (long max)) 0
+                           :else max))]
     (leaf*
      (name* trace
        (fn chars-rep-fn [p]
@@ -1392,7 +1566,7 @@
                doc (:doc (state-curr p))]
            (loop [pos pos0
                   cnt 0]
-             (if (or (and max (>= cnt max))
+             (if (or (== cnt limit)
                      (>= pos end)
                      (and doc
                           (or (zero? pos)
@@ -1405,19 +1579,21 @@
                    (or (>= cnt min)
                        (do (p-set! p :pos pos0) false)))
                (let [cp (cp-at input pos)
-                     w (loop [i 0]
-                         (if (< i n)
-                           (if (< cp (nth ranges i))
-                             0
-                             (if (<= cp (nth ranges (inc i)))
-                               #?(:clj (Character/charCount cp) :glj 1 :lg 1)
-                               (recur (+ i 2))))
-                           0))]
+                     w (long (loop [i 0]
+                               (if (< i n)
+                                 (if (< cp (rng-at ranges i))
+                                   0
+                                   (if (<= cp (rng-at ranges (+ i 1)))
+                                     #?(:clj (Character/charCount cp)
+                                        :glj 1
+                                        :lg 1)
+                                     (recur (+ i 2))))
+                                 0)))]
                  (if (zero? w)
                    (do (p-set! p :pos pos)
                        (or (>= cnt min)
                            (do (p-set! p :pos pos0) false)))
-                   (recur (+ pos (long w)) (inc cnt))))))))
+                   (recur (+ pos w) (inc cnt))))))))
        trace)))))
 
 ;; Fused character-class matcher. ranges is a flat, sorted,
@@ -1430,23 +1606,24 @@
 ;; constant trace name has no underscore, so frame-node treats it as
 ;; a chain element; no callback chain contains "chars".
 (defn chars [parser ranges]
-  (let [n (count ranges)]
+  (let [ranges (range-table ranges)
+        n (rng-count ranges)]
     (leaf*
      (name* "chars"
        (fn chars-fn [p]
          (when-not (the-end p)
            (let [input (input* p)
-                 pos (p-get p :pos)
+                 pos (long (p-get p :pos))
                  cp (cp-at input pos)]
              (loop [i 0]
                (when (< i n)
-                 (if (< cp (nth ranges i))
+                 (if (< cp (rng-at ranges i))
                    nil
-                   (if (<= cp (nth ranges (inc i)))
-                     (do (p-swap! p :pos +
-                                 #?(:clj (Character/charCount cp)
-                                    :glj 1
-                                    :lg 1))
+                   (if (<= cp (rng-at ranges (+ i 1)))
+                     (do (p-set! p :pos
+                                 (+ pos #?(:clj (Character/charCount cp)
+                                           :glj 1
+                                           :lg 1)))
                          true)
                      (recur (+ i 2)))))))))
        "chars"))))
@@ -1491,64 +1668,59 @@
       true)
     "may"))
 
+;; Repetition. The bounds are normalized once at construction: a
+;; negative max never matches, a nil max is unbounded (limit -1 is
+;; never reached by the count), so the loop compares longs only.
+;; The count never exceeds the limit, so success needs just count
+;; >= min at every exit.
 (defn rep [parser min max func]
-  (let [trace (if TRACE (str "rep(" min "," max ")") "rep")]
+  (let [trace (if TRACE (str "rep(" min "," max ")") "rep")
+        min (long min)
+        bad? (and max (neg? (long max)))
+        limit (long (if (nil? max) -1 max))]
     (name* trace
       (fn rep-fn [p]
-        (if (and max (< max 0))
+        (if bad?
           false
           (let [pos-start (p-get p :pos)]
             (loop [count 0
-                   pos (p-get p :pos)]
-              (if (and max (>= count max))
-                (if (and (>= count min) (or (nil? max) (<= count max)))
-                  true
-                  (do
-                    (p-set! p :pos pos-start)
-                    false))
+                   pos (long pos-start)]
+              (if (== count limit)
+                (or (>= count min)
+                    (do (p-set! p :pos pos-start) false))
                 (if-not (invoke p func)
-                  (if (and (>= count min) (or (nil? max) (<= count max)))
-                    true
-                    (do
-                      (p-set! p :pos pos-start)
-                      false))
-                  (if (= (p-get p :pos) pos)
-                    (if (and (>= count min) (or (nil? max) (<= count max)))
-                      true
-                      (do
-                        (p-set! p :pos pos-start)
-                        false))
-                    (recur (inc count) (p-get p :pos)))))))))
+                  (or (>= count min)
+                      (do (p-set! p :pos pos-start) false))
+                  (let [np (long (p-get p :pos))]
+                    (if (== np pos)
+                      (or (>= count min)
+                          (do (p-set! p :pos pos-start) false))
+                      (recur (inc count) np)))))))))
       trace)))
 
 (defn rep2 [parser min max func]
-  (let [trace (if TRACE (str "rep2(" min "," max ")") "rep2")]
+  (let [trace (if TRACE (str "rep2(" min "," max ")") "rep2")
+        min (long min)
+        bad? (and max (neg? (long max)))
+        limit (long (if (nil? max) -1 max))]
     (name* trace
       (fn rep2-fn [p]
-        (if (and max (< max 0))
+        (if bad?
           false
           (let [pos-start (p-get p :pos)]
             (loop [count 0
-                   pos (p-get p :pos)]
-              (if (and max (>= count max))
-                (if (and (>= count min) (or (nil? max) (<= count max)))
-                  true
-                  (do
-                    (p-set! p :pos pos-start)
-                    false))
+                   pos (long pos-start)]
+              (if (== count limit)
+                (or (>= count min)
+                    (do (p-set! p :pos pos-start) false))
                 (if-not (invoke p func)
-                  (if (and (>= count min) (or (nil? max) (<= count max)))
-                    true
-                    (do
-                      (p-set! p :pos pos-start)
-                      false))
-                  (if (= (p-get p :pos) pos)
-                    (if (and (>= count min) (or (nil? max) (<= count max)))
-                      true
-                      (do
-                        (p-set! p :pos pos-start)
-                        false))
-                    (recur (inc count) (p-get p :pos)))))))))
+                  (or (>= count min)
+                      (do (p-set! p :pos pos-start) false))
+                  (let [np (long (p-get p :pos))]
+                    (if (== np pos)
+                      (or (>= count min)
+                          (do (p-set! p :pos pos-start) false))
+                      (recur (inc count) np)))))))))
       trace)))
 
 (defn but [parser & funcs]

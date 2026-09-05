@@ -1666,12 +1666,13 @@
 ;;   | ( c-ns-anchor-property
 ;;   ( s-separate(n,c) c-ns-tag-property )? )
 (def c_ns_properties
-  (let [cache (p/body-cache)]
+  (let [cache (p/body-cache)
+        gate-ranges (p/range-table [0x21 0x21 0x26 0x26])]
     (p/gate*
      (name* "c_ns_properties"
        (fn c_ns_properties-fn [parser n c]
          (when DEBUG (debug-rule "c_ns_properties", n, c))
-         (if (p/ahead? parser [0x21 0x21 0x26 0x26])
+         (if (p/ahead? parser gate-ranges)
            (or (p/body-get cache n c)
                (p/body-put! cache n c
   (p/any parser
@@ -1698,14 +1699,15 @@
   )))
            false))
        nil)
-     (fn [parser] (p/ahead? parser [0x21 0x21 0x26 0x26])))))
+     (fn [parser] (p/ahead? parser gate-ranges)))))
 ;; [097]
 ;; c-ns-tag-property ::=
 ;;   c-verbatim-tag
 ;;   | c-ns-shorthand-tag
 ;;   | c-non-specific-tag
 (def c_ns_tag_property
-  (let [body (delay
+  (let [gate-ranges (p/range-table [0x21 0x21])
+        body (delay
                (let [parser nil]
     (p/any parser
      c_verbatim_tag,
@@ -1716,11 +1718,11 @@
      (name* "c_ns_tag_property"
        (fn c_ns_tag_property-fn [parser]
          (when DEBUG (debug-rule "c_ns_tag_property"))
-         (if (p/ahead? parser [0x21 0x21])
+         (if (p/ahead? parser gate-ranges)
            @body
            false))
        nil)
-     (fn [parser] (p/ahead? parser [0x21 0x21])))))
+     (fn [parser] (p/ahead? parser gate-ranges)))))
 ;; [098]
 ;; c-verbatim-tag ::=
 ;;   '!' '<' ns-uri-char+ '>'
@@ -1782,7 +1784,8 @@
 ;; c-ns-anchor-property ::=
 ;;   '&' ns-anchor-name
 (def c_ns_anchor_property
-  (let [body (delay
+  (let [gate-ranges (p/range-table [0x26 0x26])
+        body (delay
                (let [parser nil]
     (p/all parser
      (p/chr parser
@@ -1794,11 +1797,11 @@
      (name* "c_ns_anchor_property"
        (fn c_ns_anchor_property-fn [parser]
          (when DEBUG (debug-rule "c_ns_anchor_property"))
-         (if (p/ahead? parser [0x26 0x26])
+         (if (p/ahead? parser gate-ranges)
            @body
            false))
        nil)
-     (fn [parser] (p/ahead? parser [0x26 0x26])))))
+     (fn [parser] (p/ahead? parser gate-ranges)))))
 ;; [102]
 ;; ns-anchor-char ::=
 ;;   ns-char - c-flow-indicator
@@ -1830,7 +1833,8 @@
 ;; c-ns-alias-node ::=
 ;;   '*' ns-anchor-name
 (def c_ns_alias_node
-  (let [body (delay
+  (let [gate-ranges (p/range-table [0x2A 0x2A])
+        body (delay
                (let [parser nil]
     (p/all parser
      (p/chr parser
@@ -1842,11 +1846,11 @@
      (name* "c_ns_alias_node"
        (fn c_ns_alias_node-fn [parser]
          (when DEBUG (debug-rule "c_ns_alias_node"))
-         (if (p/ahead? parser [0x2A 0x2A])
+         (if (p/ahead? parser gate-ranges)
            @body
            false))
        nil)
-     (fn [parser] (p/ahead? parser [0x2A 0x2A])))))
+     (fn [parser] (p/ahead? parser gate-ranges)))))
 ;; [105]
 ;; e-scalar ::=
 ;;   <empty>
@@ -2249,26 +2253,17 @@
 ;;   | ( ( '?' | ':' | '-' )
 ;;   <followed_by_an_ns-plain-safe(c)> )
 (def ns_plain_first
-  (let [cache (p/body-cache)]
+  (let [out-body (p/plain-first nil [0x24 0x24 0x28 0x29 0x2B 0x2B 0x2E 0x39 0x3B 0x3D 0x41 0x5A 0x5C 0x5C 0x5E 0x5F 0x61 0x7A 0x7E 0x7E 0x85 0x85 0xA0 0xD7FF 0xE000 0xFEFE 0xFF00 0xFFFD 0x10000 0x10FFFF] [0x21 0x7E 0x85 0x85 0xA0 0xD7FF 0xE000 0xFEFE 0xFF00 0xFFFD 0x10000 0x10FFFF])
+        in-body (p/plain-first nil [0x24 0x24 0x28 0x29 0x2B 0x2B 0x2E 0x39 0x3B 0x3D 0x41 0x5A 0x5C 0x5C 0x5E 0x5F 0x61 0x7A 0x7E 0x7E 0x85 0x85 0xA0 0xD7FF 0xE000 0xFEFE 0xFF00 0xFFFD 0x10000 0x10FFFF] [0x21 0x2B 0x2D 0x5A 0x5C 0x5C 0x5E 0x7A 0x7C 0x7C 0x7E 0x7E 0x85 0x85 0xA0 0xD7FF 0xE000 0xFEFE 0xFF00 0xFFFD 0x10000 0x10FFFF])]
     (name* "ns_plain_first"
       (fn ns_plain_first-fn [parser c]
         (when DEBUG (debug-rule "ns_plain_first", c))
-        (or (p/body-get cache c)
-            (p/body-put! cache c
-  (p/any parser
-     (p/but parser
-       ns_char,
-      c_indicator
-    ),
-    (p/all parser
-       (p/chars parser [0x2D 0x2D 0x3A 0x3A 0x3F 0x3F]),
-      (p/chk parser
-         "=",
-        [ns_plain_safe, c]
-      )
-    )
-  ))))
+        (case c
+          ("flow-out" "block-key") out-body
+          ("flow-in" "flow-key") in-body
+          nil))
       nil)))
+
 ;; [127]
 ;; ns-plain-safe(c) ::=
 ;;   ( c = flow-out => ns-plain-safe-out )
@@ -2421,17 +2416,20 @@
 ;;   s-flow-folded(n)
 ;;   ns-plain-char(c) nb-ns-plain-in-line(c)
 (def s_ns_plain_next_line
-  (let [cache (p/body-cache)]
+  (let [cache (p/body-cache)
+        gate-ranges (p/range-table [0x21 0x7E 0x85 0x85 0xA0 0xD7FF 0xE000 0xFEFE 0xFF00 0xFFFD 0x10000 0x10FFFF])]
     (name* "s_ns_plain_next_line"
       (fn s_ns_plain_next_line-fn [parser n c]
         (when DEBUG (debug-rule "s_ns_plain_next_line", n, c))
-        (or (p/body-get cache n c)
-            (p/body-put! cache n c
+        (if (p/plain-next-line? parser n gate-ranges)
+          (or (p/body-get cache n c)
+              (p/body-put! cache n c
   (p/all parser
      [s_flow_folded, n],
     [ns_plain_char, c],
     [nb_ns_plain_in_line, c]
-  ))))
+  )))
+          false))
       nil)))
 ;; [135]
 ;; ns-plain-multi-line(n,c) ::=
@@ -2937,12 +2935,13 @@
 ;;   s-separate-in-line?
 ;;   <at_most_1024_characters_altogether>
 (def c_s_implicit_json_key
-  (let [cache (p/body-cache)]
+  (let [cache (p/body-cache)
+        gate-ranges (p/range-table [0x21 0x21 0x22 0x22 0x26 0x26 0x27 0x27 0x5B 0x5B 0x7B 0x7B])]
     (p/gate*
      (name* "c_s_implicit_json_key"
        (fn c_s_implicit_json_key-fn [parser c]
          (when DEBUG (debug-rule "c_s_implicit_json_key", c))
-         (if (p/ahead? parser [0x21 0x21 0x22 0x22 0x26 0x26 0x27 0x27 0x5B 0x5B 0x7B 0x7B])
+         (if (p/ahead? parser gate-ranges)
            (or (p/body-get cache c)
                (p/body-put! cache c
   (p/all parser
@@ -2955,7 +2954,7 @@
   )))
            false))
        nil)
-     (fn [parser] (p/ahead? parser [0x21 0x21 0x22 0x22 0x26 0x26 0x27 0x27 0x5B 0x5B 0x7B 0x7B])))))
+     (fn [parser] (p/ahead? parser gate-ranges)))))
 ;; [156]
 ;; ns-flow-yaml-content(n,c) ::=
 ;;   ns-plain(n,c)
@@ -2973,12 +2972,13 @@
 ;;   c-flow-sequence(n,c) | c-flow-mapping(n,c)
 ;;   | c-single-quoted(n,c) | c-double-quoted(n,c)
 (def c_flow_json_content
-  (let [cache (p/body-cache)]
+  (let [cache (p/body-cache)
+        gate-ranges (p/range-table [0x22 0x22 0x27 0x27 0x5B 0x5B 0x7B 0x7B])]
     (p/gate*
      (name* "c_flow_json_content"
        (fn c_flow_json_content-fn [parser n c]
          (when DEBUG (debug-rule "c_flow_json_content", n, c))
-         (if (p/ahead? parser [0x22 0x22 0x27 0x27 0x5B 0x5B 0x7B 0x7B])
+         (if (p/ahead? parser gate-ranges)
            (or (p/body-get cache n c)
                (p/body-put! cache n c
   (p/any parser
@@ -2989,7 +2989,7 @@
   )))
            false))
        nil)
-     (fn [parser] (p/ahead? parser [0x22 0x22 0x27 0x27 0x5B 0x5B 0x7B 0x7B])))))
+     (fn [parser] (p/ahead? parser gate-ranges)))))
 ;; [158]
 ;; ns-flow-content(n,c) ::=
 ;;   ns-flow-yaml-content(n,c) | c-flow-json-content(n,c)
@@ -3635,12 +3635,13 @@
 ;;   '-' <not_followed_by_an_ns-char>
 ;;   s-l+block-indented(n,block-in)
 (def c_l_block_seq_entry
-  (let [cache (p/body-cache)]
+  (let [cache (p/body-cache)
+        gate-ranges (p/range-table [0x2D 0x2D])]
     (p/gate*
      (name* "c_l_block_seq_entry"
        (fn c_l_block_seq_entry-fn [parser n]
          (when DEBUG (debug-rule "c_l_block_seq_entry", n))
-         (if (p/ahead? parser [0x2D 0x2D])
+         (if (p/ahead? parser gate-ranges)
            (or (p/body-get cache n)
                (p/body-put! cache n
   (p/all parser
@@ -3655,7 +3656,7 @@
   )))
            false))
        nil)
-     (fn [parser] (p/ahead? parser [0x2D 0x2D])))))
+     (fn [parser] (p/ahead? parser gate-ranges)))))
 ;; [185]
 ;; s-l+block-indented(n,c) ::=
 ;;   ( s-indent(m)
@@ -3757,12 +3758,13 @@
 ;;   ( l-block-map-explicit-value(n)
 ;;   | e-node )
 (def c_l_block_map_explicit_entry
-  (let [cache (p/body-cache)]
+  (let [cache (p/body-cache)
+        gate-ranges (p/range-table [0x3F 0x3F])]
     (p/gate*
      (name* "c_l_block_map_explicit_entry"
        (fn c_l_block_map_explicit_entry-fn [parser n]
          (when DEBUG (debug-rule "c_l_block_map_explicit_entry", n))
-         (if (p/ahead? parser [0x3F 0x3F])
+         (if (p/ahead? parser gate-ranges)
            (or (p/body-get cache n)
                (p/body-put! cache n
   (p/all parser
@@ -3774,7 +3776,7 @@
   )))
            false))
        nil)
-     (fn [parser] (p/ahead? parser [0x3F 0x3F])))))
+     (fn [parser] (p/ahead? parser gate-ranges)))))
 ;; [190]
 ;; c-l-block-map-explicit-key(n) ::=
 ;;   '?'
@@ -3957,12 +3959,13 @@
 ;;   ( c-ns-properties(n+1,c) s-separate(n+1,c) )?
 ;;   ( c-l+literal(n) | c-l+folded(n) )
 (def s_l_block_scalar
-  (let [cache (p/body-cache)]
+  (let [cache (p/body-cache)
+        gate-ranges (p/range-table [0x21 0x21 0x26 0x26 0x3E 0x3E 0x7C 0x7C])]
     (p/gate*
      (name* "s_l_block_scalar"
        (fn s_l_block_scalar-fn [parser n c]
          (when DEBUG (debug-rule "s_l_block_scalar", n, c))
-         (if (p/ahead-skip? parser [0x21 0x21 0x26 0x26 0x3E 0x3E 0x7C 0x7C])
+         (if (p/ahead-skip? parser gate-ranges)
            (or (p/body-get cache n c)
                (p/body-put! cache n c
   (p/all parser
@@ -3981,7 +3984,7 @@
   )))
            false))
        nil)
-     (fn [parser] (p/ahead-skip? parser [0x21 0x21 0x26 0x26 0x3E 0x3E 0x7C 0x7C])))))
+     (fn [parser] (p/ahead-skip? parser gate-ranges)))))
 ;; [200]
 ;; s-l+block-collection(n,c) ::=
 ;;   ( s-separate(n+1,c)
@@ -3990,12 +3993,13 @@
 ;;   ( l+block-sequence(seq-spaces(n,c))
 ;;   | l+block-mapping(n) )
 (def s_l_block_collection
-  (let [cache (p/body-cache)]
+  (let [cache (p/body-cache)
+        gate-ranges (p/range-table [0xA 0xA 0xD 0xD 0x21 0x21 0x23 0x23 0x26 0x26])]
     (p/gate*
      (name* "s_l_block_collection"
        (fn s_l_block_collection-fn [parser n c]
          (when DEBUG (debug-rule "s_l_block_collection", n, c))
-         (if (p/ahead-inline? parser [0xA 0xA 0xD 0xD 0x21 0x21 0x23 0x23 0x26 0x26])
+         (if (p/ahead-inline? parser gate-ranges)
            (or (p/body-get cache n c)
                (p/body-put! cache n c
   (p/all parser
@@ -4027,7 +4031,7 @@
   )))
            false))
        nil)
-     (fn [parser] (p/ahead-inline? parser [0xA 0xA 0xD 0xD 0x21 0x21 0x23 0x23 0x26 0x26])))))
+     (fn [parser] (p/ahead-inline? parser gate-ranges)))))
 ;; [201]
 ;; seq-spaces(n,c) ::=
 ;;   ( c = block-out => n-1 )
