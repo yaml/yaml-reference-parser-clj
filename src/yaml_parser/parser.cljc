@@ -26,9 +26,9 @@
 ;; :clj and :lg, and on :glj the vector of chars built once per parse
 ;; (Glojure strings are UTF-8 Go strings, so nth on them is O(n)).
 (defn- input* [parser]
-  #?(:clj @(:input parser)
-     :glj @(:chars parser)
-     :lg @(:input parser)))
+  #?(:clj (p-get parser :input)
+     :glj (p-get parser :chars)
+     :lg (p-get parser :input)))
 
 ;; Text of the input between two char positions. On :glj subs on a Go
 ;; string rescans the prefix on every call (O(pos), and it decodes
@@ -38,11 +38,11 @@
 ;; when the input is pure ASCII, otherwise through the char-to-byte
 ;; offset table built once per parse.
 (defn- text-between [parser pos end]
-  #?(:clj (subs @(:input parser) pos end)
-     :glj (if-let [offsets @(:offsets parser)]
-            (go/slice @(:input parser) (nth offsets pos) (nth offsets end))
-            (go/slice @(:input parser) pos end))
-     :lg (subs @(:input parser) pos end)))
+  #?(:clj (subs (p-get parser :input) pos end)
+     :glj (if-let [offsets (p-get parser :offsets)]
+            (go/slice (p-get parser :input) (nth offsets pos) (nth offsets end))
+            (go/slice (p-get parser :input) pos end))
+     :lg (subs (p-get parser :input) pos end)))
 
 ;; Char index to UTF-8 byte offset table (n+1 entries) for :glj.
 #?(:glj (defn- byte-offsets [chars]
@@ -89,10 +89,13 @@
 ;; dispatch node (see build-cb-roots/frame-node); :full marks subtrees
 ;; whose exact frame-stack shape is load-bearing (set* ancestor walks,
 ;; p/match scans), disabling the frameless fast path inside them.
+;; Frames form a linked stack through :parent (nil at the bottom); the
+;; parser's :state holds the top frame or nil when the stack is empty,
+;; so a push or pop is one allocation with no vector copying.
 #?(:clj
-   (defrecord StateFrame [name node doc lvl beg end m t full])
-   :glj
-   (defn ->StateFrame [name node doc lvl beg end m t full]
+   (defrecord StateFrame [name node doc lvl beg end m t full parent])
+   :default
+   (defn ->StateFrame [name node doc lvl beg end m t full parent]
      {:name name
       :node node
       :doc doc
@@ -101,31 +104,16 @@
       :end end
       :m m
       :t t
-      :full full})
-   :lg
-   (defn ->StateFrame [name node doc lvl beg end m t full]
-     {:name name
-      :node node
-      :doc doc
-      :lvl lvl
-      :beg beg
-      :end end
-      :m m
-      :t t
-      :full full}))
+      :full full
+      :parent parent}))
 
 ;; Default state when stack is empty
 (def default-state
-  (->StateFrame nil nil false 0 0 nil nil nil false))
+  (->StateFrame nil nil false 0 0 nil nil nil false nil))
 
 ;; Packrat memo table (see memo-key below).
 (defn- new-memo []
-  #?(:clj (java.util.HashMap.) :glj {} :lg {}))
-
-#?(:clj
-   (defrecord Parser [receiver input chars offsets pos end state memo
-                      cb-roots cb-roots-all cb-roots-base cb-chains
-                      trace-num trace-line trace-on trace-off trace-info]))
+  #?(:clj (java.util.HashMap. 2048) :glj {} :lg {}))
 
 ;; Parser state - uses volatiles for mutable state. On :clj the holder
 ;; is a record so the per-call field reads are direct.
@@ -136,7 +124,7 @@
                 :offsets (volatile! nil)
                 :pos (volatile! 0)
                 :end (volatile! 0)
-                :state (volatile! [])
+                :state (volatile! nil)
                 :memo (volatile! (new-memo))
                 :cb-roots (volatile! {})
                 :cb-roots-all (volatile! {})
@@ -147,19 +135,34 @@
                 :trace-on (volatile! true)
                 :trace-off (volatile! 0)
                 :trace-info (volatile! ["" "" "" 0])}
-        parser #?(:clj (map->Parser fields) :glj fields :lg fields)]
+        parser #?(:clj (map->Parser fields) :default fields)]
     ;; Link parser to receiver (stores parser directly in the receiver copy, not as atom)
-    (vswap! (:receiver parser) assoc :parser parser)
+    (p-swap! parser :receiver assoc :parser parser)
     parser))
 
 ;; State management
 (defn state-curr [parser]
-  (or (peek @(:state parser)) default-state))
+  (or (p-get parser :state) default-state))
 
 (defn state-prev [parser]
-  (let [state @(:state parser)]
-    (when (>= (count state) 2)
-      (nth state (- (count state) 2)))))
+  (:parent (p-get parser :state)))
+
+;; The frame stack as a vector, bottom frame first, for the rare walks
+;; that index it (set*); state-relink! stores such a vector back after
+;; the frames from index lo up have been replaced.
+(defn- state-frames [parser]
+  (loop [f (p-get parser :state) acc ()]
+    (if f
+      (recur (:parent f) (conj acc f))
+      (vec acc))))
+
+(defn- state-relink! [parser frames ^long lo]
+  (let [n (count frames)]
+    (loop [i lo
+           parent (:parent (nth frames lo))]
+      (if (< i n)
+        (recur (inc i) (assoc (nth frames i) :parent parent))
+        (p-set! parser :state parent)))))
 
 ;; (callback-rules is defined in prelude.cljc, folded into the rule flags.)
 
@@ -231,7 +234,7 @@
 (defn- frame-node [parser parent-node name ^long flags]
   (if (pos? (bit-and flags FLAG-ANCHOR))
     (when (pos? (bit-and flags FLAG-CBROOT))
-      (get @(:cb-roots parser) name))
+      (get (p-get parser :cb-roots) name))
     (when parent-node
       (let [kids (:kids parent-node)
             k (get @kids name ::miss)]
@@ -240,11 +243,11 @@
                           (str "x" (hex-char c))
                           (str/replace name #"\(.*" ""))
                 chain (str (:chain parent-node) "__" mangled)
-                callbacks (:callbacks @(:receiver parser))
+                callbacks (:callbacks (p-get parser :receiver))
                 try-cb (get callbacks (str "try__" chain))
                 got-cb (get callbacks (str "got__" chain))
                 not-cb (get callbacks (str "not__" chain))
-                ext (contains? @(:cb-chains parser) chain)
+                ext (contains? (p-get parser :cb-chains) chain)
                 node (when (or try-cb got-cb not-cb ext)
                        {:chain chain
                         :ext ext
@@ -262,44 +265,42 @@
                  (frame-node parser (:node curr) name flags)
                  flags)))
   ([parser name node flags]
-   (let [curr (state-curr parser)
+   (let [parent (p-get parser :state)
+         curr (or parent default-state)
          flags (long flags)]
-     (vswap! (:state parser) conj
+     (p-set! parser :state
              (->StateFrame name
                            node
                            (if (pos? (bit-and flags FLAG-DOC))
                              true
                              (:doc curr))
-                           (inc (:lvl curr))
-                           @(:pos parser)
+                           (inc (long (:lvl curr)))
+                           (p-get parser :pos)
                            nil
                            (:m curr)
                            (:t curr)
                            (cond
                              (pos? (bit-and flags FLAG-FULL-CLEAR)) false
                              (pos? (bit-and flags FLAG-FULL-ROOT)) true
-                             :else (:full curr)))))))
+                             :else (:full curr))
+                           parent)))))
 
 (defn state-pop [parser]
-  (let [state @(:state parser)
-        child (peek state)
-        parents (pop state)]
-    (vreset! (:state parser)
-             (if (seq parents)
-               (let [curr (peek parents)]
-                 (conj (pop parents)
-                       (assoc curr
-                              :beg (:beg child)
-                              :end @(:pos parser))))
-               parents))))
+  (let [child (p-get parser :state)
+        parent (:parent child)]
+    (p-set! parser :state
+            (when parent
+              (assoc parent
+                     :beg (:beg child)
+                     :end (p-get parser :pos))))))
 
 (defn receive [parser node type pos]
   (when-let [receiver-fn (get (:cbs node) type)]
-    (let [curr-pos @(:pos parser)
+    (let [curr-pos (p-get parser :pos)
           text (if (<= pos curr-pos)
                  (text-between parser pos curr-pos)
                  "")]
-      (receiver-fn @(:receiver parser)
+      (receiver-fn (p-get parser :receiver)
                    {:text text
                     :state (state-curr parser)
                     :start pos}))))
@@ -312,19 +313,21 @@
 ;; volatiles below are the only mutable receiver state reachable from
 ;; flow-rule handlers; a hit is valid only when their current values
 ;; equal the recorded entry snapshot.
-(def ^:private memo-vol-keys
-  [:anchor :tag :tag-map :tag-handle
-   :document-start :document-end :in-scalar :first])
-
 (defn- memo-vols [receiver]
-  [@(:anchor receiver) @(:tag receiver)
-   @(:tag-map receiver) @(:tag-handle receiver)
-   @(:document-start receiver) @(:document-end receiver)
-   @(:in-scalar receiver) @(:first receiver)])
+  [(r-get receiver :anchor) (r-get receiver :tag)
+   (r-get receiver :tag-map) (r-get receiver :tag-handle)
+   (r-get receiver :document-start) (r-get receiver :document-end)
+   (r-get receiver :in-scalar) (r-get receiver :first)])
 
 (defn- memo-restore-vols! [receiver vols]
-  (dorun (map (fn [k v] (vreset! (get receiver k) v))
-              memo-vol-keys vols)))
+  (r-set! receiver :anchor (nth vols 0))
+  (r-set! receiver :tag (nth vols 1))
+  (r-set! receiver :tag-map (nth vols 2))
+  (r-set! receiver :tag-handle (nth vols 3))
+  (r-set! receiver :document-start (nth vols 4))
+  (r-set! receiver :document-end (nth vols 5))
+  (r-set! receiver :in-scalar (nth vols 6))
+  (r-set! receiver :first (nth vols 7)))
 
 ;; Memo keys are one packed long: pos (28 bits), memo rule id (5),
 ;; the two rule arguments (13 each; an indent n offset by 2, or a
@@ -352,33 +355,35 @@
           (bit-shift-left c2 46)))
 
 (defn- memo-get [parser key]
-  #?(:clj (.get ^java.util.HashMap @(:memo parser) key)
-     :glj (get @(:memo parser) key)
-     :lg (get @(:memo parser) key)))
+  #?(:clj (let [^java.util.HashMap m (p-get parser :memo)] (.get m key))
+     :glj (get (p-get parser :memo) key)
+     :lg (get (p-get parser :memo) key)))
 
 (defn- memo-put! [parser key entry]
-  #?(:clj (.put ^java.util.HashMap @(:memo parser) key entry)
-     :glj (vswap! (:memo parser) assoc key entry)
-     :lg (vswap! (:memo parser) assoc key entry)))
+  #?(:clj (let [^java.util.HashMap m (p-get parser :memo)]
+            (.put m key entry))
+     :glj (p-swap! parser :memo assoc key entry)
+     :lg (p-swap! parser :memo assoc key entry)))
 
 (defn- memo-frame-len [receiver top?]
   (if top?
-    (count @(:events receiver))
-    (count (peek @(:cache receiver)))))
+    (count (r-get receiver :events))
+    (count (peek (r-get receiver :cache)))))
 
 (defn- memo-delta [receiver top? base]
   (let [frame (if top?
-                @(:events receiver)
-                (peek @(:cache receiver)))]
+                (r-get receiver :events)
+                (peek (r-get receiver :cache)))]
     (subvec frame base)))
 
 (defn- memo-replay! [parser receiver top? hit]
-  (vreset! (:pos parser) (:end-pos hit))
-  (when (seq (:events hit))
+  (p-set! parser :pos (:end-pos hit))
+  (when (pos? (count (:events hit)))
     (if top?
-      (vswap! (:events receiver) into (:events hit))
-      (vswap! (:cache receiver)
-              (fn [c] (conj (pop c) (into (peek c) (:events hit)))))))
+      (r-swap! receiver :events into (:events hit))
+      (let [c (r-get receiver :cache)]
+        (r-set! receiver :cache
+                (conj (pop c) (into (peek c) (:events hit)))))))
   (memo-restore-vols! receiver (:exit-vols hit))
   (:value hit))
 
@@ -418,9 +423,11 @@
          (when-not (fn? func)
            (FAIL (str "Bad call type '" (typeof* func) "' for '" func "'")))
 
-         (let [fmeta (meta func)
-               trace (or (:trace fmeta) (str func))
-               flags (long (or (:flags fmeta) (rule-flags trace)))
+         (let [r (rule-of func)
+               trace (if r (rule-trace r) (str func))
+               flags #?(:clj (if r (rule-bits r) (rule-flags trace))
+                        :default (long (or (:flags r)
+                                           (rule-flags trace))))
                curr (state-curr parser)
                node (frame-node parser (:node curr) trace flags)
                ;; Frameless additionally requires the parent node to be
@@ -434,7 +441,7 @@
                ;; node suffices.
                fast (when (and FAST (nil? node))
                       (cond
-                        (:leaf fmeta) :leaf
+                        (and r (rule-leaf? r)) :leaf
                         (and (not (:ext (:node curr)))
                              (not (:full curr))
                              (zero? (bit-and flags FLAG-FRAMED)))
@@ -444,7 +451,7 @@
                ;; the common arities are applied directly so no
                ;; argument vector is built per call.
                nargs (long (if fvec (count fvec) 1))
-               gate (:gate fmeta)]
+               gate (when r (rule-gate r))]
            (if (and gate
                     (not (gate parser))
                     ;; A failed gate skips the frame and the memo probe
@@ -474,16 +481,11 @@
              ;; there depends on it; nothing reads them elsewhere.
              :leaf
              (if (:full curr)
-               (let [pos0 @(:pos parser)
+               (let [pos0 (p-get parser :pos)
                      value (func parser)]
-                 (vswap! (:state parser)
-                         (fn [s]
-                           (let [i (dec (count s))]
-                             (if (neg? i)
-                               s
-                               (assoc s i (assoc (nth s i)
-                                                 :beg pos0
-                                                 :end @(:pos parser)))))))
+                 (when-let [top (p-get parser :state)]
+                   (p-set! parser :state
+                           (assoc top :beg pos0 :end (p-get parser :pos))))
                  value)
                (func parser))
 
@@ -501,9 +503,8 @@
                                     3 (func parser
                                             (call-arg parser (nth fvec 1))
                                             (call-arg parser (nth fvec 2)))
-                                    (apply func parser
-                                           (mapv #(call-arg parser %)
-                                                 (subvec fvec 1))))]
+                                    (FAIL (str "Too many arguments for '"
+                                               trace "'")))]
                            (if (or (fn? v) (vector? v))
                              (invoke parser v)
                              v))]
@@ -516,10 +517,8 @@
 
                (let [a1 (when (> nargs 1) (call-arg parser (nth fvec 1)))
                      a2 (when (> nargs 2) (call-arg parser (nth fvec 2)))
-                     more (when (> nargs 3)
-                            (mapv #(call-arg parser %) (subvec fvec 3)))
-                     pos @(:pos parser)
-                     receiver (when MEMO @(:receiver parser))
+                     pos (p-get parser :pos)
+                     receiver (when MEMO (p-get parser :receiver))
                      memo? (and MEMO
                                 (= type "boolean")
                                 (pos? (bit-and flags FLAG-MEMO))
@@ -530,12 +529,12 @@
                      ;; function metadata) disables memoization for the
                      ;; call rather than packing a nil key.
                      memo-id (when memo?
-                               (or (:memo-id fmeta)
+                               (or (when r (rule-memo-id r))
                                    (get memo-rule-ids trace)))
                      memo? (and memo? memo-id
                                 (< nargs 4) (>= c1 0) (>= c2 0)
                                 (< (long pos) 268435456))
-                     top? (when memo? (empty? @(:cache receiver)))
+                     top? (when memo? (empty? (r-get receiver :cache)))
                      key (when memo?
                            (bit-or
                             (memo-key pos memo-id c1 c2)
@@ -552,14 +551,15 @@
                      value
                      (if hit
                        (memo-replay! parser receiver top? hit)
-                       (let [depth (when memo? (count @(:cache receiver)))
+                       (let [depth (when memo? (count (r-get receiver :cache)))
                              base (when memo? (memo-frame-len receiver top?))
                              _ (receive parser node :try pos)
                              value (let [v (case nargs
                                               1 (func parser)
                                               2 (func parser a1)
                                               3 (func parser a1 a2)
-                                              (apply func parser a1 a2 more))]
+                                              (FAIL (str "Too many arguments "
+                                                         "for '" trace "'")))]
                                      (if (or (fn? v) (vector? v))
                                        (invoke parser v)
                                        v))]
@@ -576,10 +576,10 @@
                          ;; unbalanced; such a result cannot be replayed
                          ;; from its entry frame.
                          (when (and memo?
-                                    (= depth (count @(:cache receiver))))
+                                    (= depth (count (r-get receiver :cache))))
                            (memo-put! parser key
                                    {:value value
-                                    :end-pos @(:pos parser)
+                                    :end-pos (p-get parser :pos)
                                     :events (memo-delta receiver top? base)
                                     :entry-vols entry-vols
                                     :exit-vols (memo-vols receiver)}))
@@ -601,18 +601,21 @@
   ([parser f type]
   (let [fvec (when (vector? f) f)
         func (if fvec (nth fvec 0) f)
-        fmeta (when (fn? func) (meta func))
-        flags (:flags fmeta)]
+        r (rule-of func)]
     (if (and FAST
-             flags
-             (zero? (bit-and (long flags) FLAG-VIA-CALL))
+             r
+             #?(:clj (zero? (bit-and (rule-bits r) FLAG-VIA-CALL))
+                :default (let [flags (rule-bits r)]
+                           (and flags
+                                (zero? (bit-and (long flags)
+                                                FLAG-VIA-CALL)))))
              (let [curr (state-curr parser)]
                (and (not (:ext (:node curr))) (not (:full curr)))))
       (do
         (when COUNT
-          (count! (:trace fmeta))
+          (count! (rule-trace r))
           (count! :path/direct))
-        (let [gate (:gate fmeta)]
+        (let [gate (rule-gate r)]
           (if (and gate (not (gate parser)))
             false
             (let [v (if fvec
@@ -621,8 +624,8 @@
                         3 (func parser
                                 (call-arg parser (nth fvec 1))
                                 (call-arg parser (nth fvec 2)))
-                        (apply func parser
-                               (mapv #(call-arg parser %) (subvec fvec 1))))
+                        (FAIL (str "Too many arguments for '"
+                                   (rule-trace r) "'")))
                       (func parser))]
               (if (or (fn? v) (vector? v))
                 (invoke parser v type)
@@ -631,14 +634,14 @@
 
 ;; Special functions - internal versions
 (defn start-of-line* [parser]
-  (let [pos @(:pos parser)
+  (let [pos (p-get parser :pos)
         input (input* parser)]
     (or (= pos 0)
-        (>= pos @(:end parser))
+        (>= pos (p-get parser :end))
         (= (char-at input (dec pos)) \newline))))
 
 (defn end-of-stream* [parser]
-  (>= @(:pos parser) @(:end parser)))
+  (>= (p-get parser :pos) (p-get parser :end)))
 
 #?(:lg nil
    :default
@@ -666,9 +669,9 @@
   (or (end-of-stream* parser)
       (and (:doc (state-curr parser))
            (start-of-line* parser)
-           #?(:clj (doc-end-marker? (input* parser) @(:pos parser))
-              :glj (doc-end-marker? (input* parser) @(:pos parser))
-              :lg (let [remaining (subs @(:input parser) @(:pos parser))
+           #?(:clj (doc-end-marker? (input* parser) (p-get parser :pos))
+              :glj (doc-end-marker? (input* parser) (p-get parser :pos))
+              :lg (let [remaining (subs (p-get parser :input) (p-get parser :pos))
                         prefix (re-find #"^(?:---|\.\.\.)" remaining)]
                     (when prefix
                       (let [after (subs remaining (count prefix))]
@@ -694,7 +697,7 @@
 (defn ahead? [parser ranges]
   (if GATE
     (when-not (the-end parser)
-      (let [cp (cp-at (input* parser) @(:pos parser))
+      (let [cp (cp-at (input* parser) (p-get parser :pos))
             n (count ranges)]
         (loop [i 0]
           (when (< i n)
@@ -719,9 +722,9 @@
 (defn ahead-skip? [parser ranges]
   (if GATE
     (let [input (input* parser)
-          end (long @(:end parser))
+          end (long (p-get parser :end))
           n (count ranges)]
-      (loop [i (long @(:pos parser))]
+      (loop [i (long (p-get parser :pos))]
         (if (>= i end)
           false
           (let [ch (char-at input i)]
@@ -755,8 +758,8 @@
 (defn ahead-inline? [parser ranges]
   (if GATE
     (let [input (input* parser)
-          end (long @(:end parser))
-          pos (long @(:pos parser))
+          end (long (p-get parser :end))
+          pos (long (p-get parser :pos))
           n (count ranges)]
       (or (zero? pos)
           (= (char-at input (dec pos)) \newline)
@@ -804,14 +807,73 @@
 ;; make no nested calls, and are eligible for call's leaf fast path.
 ;; Public because the generated grammar marks fused class rules too.
 (defn leaf* [f]
-  (vary-meta f assoc :leaf true))
+  (leaf-rule f))
+
+;; Generated rule bodies are combinator trees that depend only on the
+;; rule arguments (n, c, t and a set-m rule's detected m), so each rule
+;; keeps one tree per distinct argument set. The key is one packed
+;; long: 20 bits per argument, a number offset by 2 or a small id for
+;; the context and chomping strings. An argument that does not fit
+;; simply rebuilds the tree. On :clj the table is a mutable
+;; java.util.HashMap so a lookup is one probe with no key allocation
+;; beyond the boxed long.
+(def ^:private body-arg-ids
+  {"block-in" 1 "block-out" 2 "block-key" 3
+   "flow-in" 4 "flow-out" 5 "flow-key" 6
+   "strip" 7 "clip" 8 "keep" 9})
+
+(defn- body-arg-code ^long [a]
+  (cond
+    (nil? a) 0
+    (number? a) (let [v (+ (long a) 2)]
+                  (if (< 0 v 1048576) v -1))
+    :else (long (get body-arg-ids a -1))))
+
+(defn- body-key ^long [^long c1 ^long c2 ^long c3]
+  (if (or (neg? c1) (neg? c2) (neg? c3))
+    -1
+    (bit-or c1 (bit-shift-left c2 20) (bit-shift-left c3 40))))
+
+(defn body-cache []
+  #?(:clj (java.util.HashMap.) :default (volatile! {})))
+
+(defn- body-lookup [cache ^long key]
+  (when-not (neg? key)
+    #?(:clj (.get ^java.util.HashMap cache key)
+       :default (get @cache key))))
+
+(defn- body-store! [cache ^long key body]
+  (when-not (neg? key)
+    #?(:clj (.put ^java.util.HashMap cache key body)
+       :default (vswap! cache assoc key body)))
+  body)
+
+(defn body-get
+  ([cache a]
+   (body-lookup cache (body-key (body-arg-code a) 0 0)))
+  ([cache a b]
+   (body-lookup cache (body-key (body-arg-code a) (body-arg-code b) 0)))
+  ([cache a b c]
+   (body-lookup cache (body-key (body-arg-code a) (body-arg-code b)
+                                (body-arg-code c)))))
+
+(defn body-put!
+  ([cache a body]
+   (body-store! cache (body-key (body-arg-code a) 0 0) body))
+  ([cache a b body]
+   (body-store! cache (body-key (body-arg-code a) (body-arg-code b) 0)
+                body))
+  ([cache a b c body]
+   (body-store! cache (body-key (body-arg-code a) (body-arg-code b)
+                                (body-arg-code c))
+                body)))
 
 ;; Mark a rule with a lookahead gate predicate (see GATE-FIRST and
 ;; friends in util/generate-yaml-grammar). call and invoke run it
 ;; before doing any per-call work; the generated body keeps its own
 ;; copy of the gate for the targets without function metadata.
 (defn gate* [f pred]
-  (vary-meta f assoc :gate pred))
+  (gate-rule f pred))
 
 ;; Fused nb-ns-plain-in-line(c) scanner: ( s-white* ns-plain-char(c) )*
 ;; as one leaf matcher. safe is the context's ns-plain-safe class,
@@ -838,9 +900,9 @@
      (name* "plain+"
        (fn plain-in-line-fn [p]
          (let [input (input* p)
-               end (long @(:end p))
+               end (long (p-get p :end))
                doc (:doc (state-curr p))]
-           (loop [pos (long @(:pos p))]
+           (loop [pos (long (p-get p :pos))]
              (let [q (long (loop [i pos]
                                (if (< i end)
                                  (let [ch (char-at input i)]
@@ -882,7 +944,7 @@
 
                            :else 0)))]
                (if (zero? w)
-                 (do (vreset! (:pos p) pos)
+                 (do (p-set! p :pos pos)
                      true)
                  (recur (+ q (long w))))))))
        "plain+"))))
@@ -903,13 +965,13 @@
      (name* "squo+"
        (fn squo-scan-fn [p]
          (let [input (input* p)
-               end (long @(:end p))
+               end (long (p-get p :end))
                doc (:doc (state-curr p))
                finish (fn [cur commit]
-                        (vreset! (:pos p) (if keep cur commit))
+                        (p-set! p :pos (if keep cur commit))
                         true)]
-           (loop [commit (long @(:pos p))
-                  cur (long @(:pos p))]
+           (loop [commit (long (p-get p :pos))
+                  cur (long (p-get p :pos))]
              (if (or (>= cur end)
                      (and doc
                           (or (zero? cur)
@@ -977,13 +1039,13 @@
      (name* "dquo+"
        (fn dquo-scan-fn [p]
          (let [input (input* p)
-               end (long @(:end p))
+               end (long (p-get p :end))
                doc (:doc (state-curr p))
                finish (fn [cur commit]
-                        (vreset! (:pos p) (if keep cur commit))
+                        (p-set! p :pos (if keep cur commit))
                         true)]
-           (loop [commit (long @(:pos p))
-                  cur (long @(:pos p))]
+           (loop [commit (long (p-get p :pos))
+                  cur (long (p-get p :pos))]
              (if (or (>= cur end)
                      (and doc
                           (or (zero? cur)
@@ -1043,11 +1105,11 @@
      (fn indent-cmp-fn [p]
        (when consume
          (let [input (input* p)
-               end (long @(:end p))]
-           (loop [i (long @(:pos p))]
+               end (long (p-get p :end))]
+           (loop [i (long (p-get p :pos))]
              (if (and (< i end) (= (char-at input i) \space))
                (recur (inc i))
-               (vreset! (:pos p) i)))))
+               (p-set! p :pos i)))))
        true)
      "indent-cmp")))
 
@@ -1057,8 +1119,8 @@
    (name* "sep+"
      (fn sep-in-line-fn [p]
        (let [input (input* p)
-             end (long @(:end p))
-             pos (long @(:pos p))
+             end (long (p-get p :end))
+             pos (long (p-get p :pos))
              w (loop [i pos]
                  (if (and (< i end)
                           (let [ch (char-at input i)]
@@ -1066,7 +1128,7 @@
                    (recur (inc i))
                    (- i pos)))]
          (cond
-           (pos? w) (do (vreset! (:pos p) (+ pos w)) true)
+           (pos? w) (do (p-set! p :pos (+ pos w)) true)
            (or (zero? pos)
                (= (char-at input (dec pos)) \newline)) true
            :else false)))
@@ -1173,10 +1235,10 @@
     (leaf*
      (name* "comments+"
        (fn comments-scan-fn [p]
-         (when-let [r (comments* (input* p) @(:end p)
+         (when-let [r (comments* (input* p) (p-get p :end)
                                  (:doc (state-curr p))
-                                 nb-ranges nn @(:pos p))]
-           (vreset! (:pos p) r)
+                                 nb-ranges nn (p-get p :pos))]
+           (p-set! p :pos r)
            true))
        "comments+"))))
 
@@ -1200,8 +1262,8 @@
      (name* "sep-lines"
        (fn sep-lines-fn [p]
          (let [input (input* p)
-               end (long @(:end p))
-               pos0 (long @(:pos p))
+               end (long (p-get p :end))
+               pos0 (long (p-get p :pos))
                white-run (fn [pos]
                            (loop [i (long pos)]
                              (if (and (< i end)
@@ -1219,11 +1281,11 @@
                               (recur (inc i))
                               (- i c)))]
                    (when (= sp n)
-                     (vreset! (:pos p) (white-run (+ c n)))
+                     (p-set! p :pos (white-run (+ c n)))
                      true)))
                (let [w (white-run pos0)]
                  (cond
-                   (> w pos0) (do (vreset! (:pos p) w) true)
+                   (> w pos0) (do (p-set! p :pos w) true)
                    (or (zero? pos0)
                        (= (char-at input (dec pos0)) \newline)) true
                    :else false)))))
@@ -1243,17 +1305,17 @@
    (name* "brk"
      (fn brk-fn [p]
        (when-not (the-end p)
-         (let [c (char-at (input* p) @(:pos p))]
+         (let [c (char-at (input* p) (p-get p :pos))]
            (cond
              (= c \return)
-             (do (vswap! (:pos p) inc)
+             (do (p-swap! p :pos inc)
                  (when (and (not (the-end p))
-                            (= (char-at (input* p) @(:pos p)) \newline))
-                   (vswap! (:pos p) inc))
+                            (= (char-at (input* p) (p-get p :pos)) \newline))
+                   (p-swap! p :pos inc))
                  true)
 
              (= c \newline)
-             (do (vswap! (:pos p) inc)
+             (do (p-swap! p :pos inc)
                  true)
 
              :else nil))))
@@ -1269,11 +1331,11 @@
                (name* trace
                  (fn chr-fn [p]
                    (when-not (the-end p)
-                     (when (= (char-at (input* p) @(:pos p))
+                     (when (= (char-at (input* p) (p-get p :pos))
                               #?(:clj (.charValue ^Character c)
                                  :glj c
                                  :lg c))
-                       (vswap! (:pos p) inc)
+                       (p-swap! p :pos inc)
                        true)))
                  trace))]
         (vswap! chr-cache assoc char f)
@@ -1295,10 +1357,10 @@
                  (fn rng-fn [p]
                    (when-not (the-end p)
                      (let [input (input* p)
-                           pos @(:pos p)
+                           pos (p-get p :pos)
                            cp (cp-at input pos)]
                        (when (and (>= cp lo) (<= cp hi))
-                         (vswap! (:pos p) + #?(:clj (Character/charCount cp)
+                         (p-swap! p :pos + #?(:clj (Character/charCount cp)
                                                 :glj 1
                                                 :lg 1))
                          true))))
@@ -1325,8 +1387,8 @@
      (name* trace
        (fn chars-rep-fn [p]
          (let [input (input* p)
-               end (long @(:end p))
-               pos0 (long @(:pos p))
+               end (long (p-get p :end))
+               pos0 (long (p-get p :pos))
                doc (:doc (state-curr p))]
            (loop [pos pos0
                   cnt 0]
@@ -1339,9 +1401,9 @@
                              :glj (doc-end-marker? input pos)
                              :lg (re-find #"^(?:---|\.\.\.)(\s|$)"
                                           (subs input pos)))))
-               (do (vreset! (:pos p) pos)
+               (do (p-set! p :pos pos)
                    (or (>= cnt min)
-                       (do (vreset! (:pos p) pos0) false)))
+                       (do (p-set! p :pos pos0) false)))
                (let [cp (cp-at input pos)
                      w (loop [i 0]
                          (if (< i n)
@@ -1352,9 +1414,9 @@
                                (recur (+ i 2))))
                            0))]
                  (if (zero? w)
-                   (do (vreset! (:pos p) pos)
+                   (do (p-set! p :pos pos)
                        (or (>= cnt min)
-                           (do (vreset! (:pos p) pos0) false)))
+                           (do (p-set! p :pos pos0) false)))
                    (recur (+ pos (long w)) (inc cnt))))))))
        trace)))))
 
@@ -1374,14 +1436,14 @@
        (fn chars-fn [p]
          (when-not (the-end p)
            (let [input (input* p)
-                 pos @(:pos p)
+                 pos (p-get p :pos)
                  cp (cp-at input pos)]
              (loop [i 0]
                (when (< i n)
                  (if (< cp (nth ranges i))
                    nil
                    (if (<= cp (nth ranges (inc i)))
-                     (do (vswap! (:pos p) +
+                     (do (p-swap! p :pos +
                                  #?(:clj (Character/charCount cp)
                                     :glj 1
                                     :lg 1))
@@ -1395,7 +1457,7 @@
         n (count fv)]
     (name* "all"
       (fn all-fn [p]
-        (let [pos @(:pos p)]
+        (let [pos (p-get p :pos)]
           (loop [i 0]
             (if (< i n)
               (let [f (nth fv i)]
@@ -1404,7 +1466,7 @@
                 (if (invoke p f)
                   (recur (inc i))
                   (do
-                    (vreset! (:pos p) pos)
+                    (p-set! p :pos pos)
                     false)))
               true))))
       "all")))
@@ -1435,28 +1497,28 @@
       (fn rep-fn [p]
         (if (and max (< max 0))
           false
-          (let [pos-start @(:pos p)]
+          (let [pos-start (p-get p :pos)]
             (loop [count 0
-                   pos @(:pos p)]
+                   pos (p-get p :pos)]
               (if (and max (>= count max))
                 (if (and (>= count min) (or (nil? max) (<= count max)))
                   true
                   (do
-                    (vreset! (:pos p) pos-start)
+                    (p-set! p :pos pos-start)
                     false))
                 (if-not (invoke p func)
                   (if (and (>= count min) (or (nil? max) (<= count max)))
                     true
                     (do
-                      (vreset! (:pos p) pos-start)
+                      (p-set! p :pos pos-start)
                       false))
-                  (if (= @(:pos p) pos)
+                  (if (= (p-get p :pos) pos)
                     (if (and (>= count min) (or (nil? max) (<= count max)))
                       true
                       (do
-                        (vreset! (:pos p) pos-start)
+                        (p-set! p :pos pos-start)
                         false))
-                    (recur (inc count) @(:pos p)))))))))
+                    (recur (inc count) (p-get p :pos)))))))))
       trace)))
 
 (defn rep2 [parser min max func]
@@ -1465,28 +1527,28 @@
       (fn rep2-fn [p]
         (if (and max (< max 0))
           false
-          (let [pos-start @(:pos p)]
+          (let [pos-start (p-get p :pos)]
             (loop [count 0
-                   pos @(:pos p)]
+                   pos (p-get p :pos)]
               (if (and max (>= count max))
                 (if (and (>= count min) (or (nil? max) (<= count max)))
                   true
                   (do
-                    (vreset! (:pos p) pos-start)
+                    (p-set! p :pos pos-start)
                     false))
                 (if-not (invoke p func)
                   (if (and (>= count min) (or (nil? max) (<= count max)))
                     true
                     (do
-                      (vreset! (:pos p) pos-start)
+                      (p-set! p :pos pos-start)
                       false))
-                  (if (= @(:pos p) pos)
+                  (if (= (p-get p :pos) pos)
                     (if (and (>= count min) (or (nil? max) (<= count max)))
                       true
                       (do
-                        (vreset! (:pos p) pos-start)
+                        (p-set! p :pos pos-start)
                         false))
-                    (recur (inc count) @(:pos p)))))))))
+                    (recur (inc count) (p-get p :pos)))))))))
       trace)))
 
 (defn but [parser & funcs]
@@ -1495,19 +1557,19 @@
     (name* "but"
       (fn but-fn [p]
         (when-not (the-end p)
-          (let [pos1 @(:pos p)]
+          (let [pos1 (p-get p :pos)]
             (when (invoke p (nth fv 0))
-              (let [pos2 @(:pos p)]
-                (vreset! (:pos p) pos1)
+              (let [pos2 (p-get p :pos)]
+                (p-set! p :pos pos1)
                 (loop [i 1]
                   (if (< i n)
                     (if (invoke p (nth fv i))
                       (do
-                        (vreset! (:pos p) pos1)
+                        (p-set! p :pos pos1)
                         false)
                       (recur (inc i)))
                     (do
-                      (vreset! (:pos p) pos2)
+                      (p-set! p :pos pos2)
                       true))))))))
       "but")))
 
@@ -1515,11 +1577,11 @@
   (let [trace (if TRACE (str "chk(" type "," (stringify expr) ")") "chk")]
     (name* trace
       (fn chk-fn [p]
-        (let [pos @(:pos p)]
+        (let [pos (p-get p :pos)]
           (when (= type "<=")
-            (vswap! (:pos p) dec))
+            (p-swap! p :pos dec))
           (let [ok (invoke p expr)]
-            (vreset! (:pos p) pos)
+            (p-set! p :pos pos)
             (if (= type "!")
               (not ok)
               ok))))
@@ -1563,27 +1625,24 @@
             (let [value (if (= value "auto-detect")
                           (auto-detect p)
                           value)]
-              ;; Update state-prev
-              (vswap! (:state p)
-                     (fn [s]
-                       (if (< (count s) 2)
-                         s
-                         (let [state-prev (nth s (- (count s) 2))]
-                           (assoc s (- (count s) 2)
-                                  (assoc state-prev (keyword var) value))))))
-              ;; Propagate to parent scopes
-              (let [state @(:state p)
-                    size (count state)]
-                (when (not= (:name (nth state (- size 2))) "all")
-                  (loop [i 3]
-                    (when (< i size)
-                      (let [idx (- size i 1)
-                            st (nth state idx)]
-                        (vswap! (:state p)
-                               (fn [s]
-                                 (assoc s idx (assoc st (keyword var) value))))
-                        (when-not (= (:name st) "s_l_block_scalar")
-                          (recur (inc i))))))))
+              ;; Update state-prev, then propagate to parent scopes
+              (let [frames (state-frames p)
+                    size (count frames)
+                    k (keyword var)]
+                (when (>= size 2)
+                  (let [prev (nth frames (- size 2))
+                        frames (assoc frames (- size 2) (assoc prev k value))]
+                    (if (= (:name prev) "all")
+                      (state-relink! p frames (- size 2))
+                      (loop [i 3 frames frames]
+                        (let [idx (- size i 1)]
+                          (if (< i size)
+                            (let [st (nth frames idx)
+                                  frames (assoc frames idx (assoc st k value))]
+                              (if (= (:name st) "s_l_block_scalar")
+                                (state-relink! p frames idx)
+                                (recur (inc i) frames)))
+                            (state-relink! p frames (inc idx)))))))))
               true))))
       trace)))
 
@@ -1618,19 +1677,19 @@
 (def ^:private match-rule
   (name* "match"
     (fn match-fn [p]
-      (let [state @(:state p)]
-        (loop [i (dec (count state))]
-          (when (> i 0)
-            (if (:end (nth state i))
-              (let [{:keys [beg end]} (nth state i)]
-                ;; Handle case where beg > end (return empty string like JS)
-                (if (<= beg end)
-                  (text-between p beg end)
-                  ""))
-              (do
-                (when (= i 1)
-                  (FAIL "Can't find match"))
-                (recur (dec i))))))))
+      ;; Scan from the top frame down to (not including) the bottom one.
+      (loop [f (p-get p :state)]
+        (when-let [parent (:parent f)]
+          (if (:end f)
+            (let [{:keys [beg end]} f]
+              ;; Handle case where beg > end (return empty string like JS)
+              (if (<= beg end)
+                (text-between p beg end)
+                ""))
+            (do
+              (when (nil? (:parent parent))
+                (FAIL "Can't find match"))
+              (recur parent))))))
     "match"))
 
 (defn match [parser]
@@ -1716,7 +1775,7 @@
   spaces at the start of the next line (group 2, m-raw)."
   [parser n]
   (when COUNT (count! :auto-detect-indent))
-  (let [pos (long @(:pos parser))
+  (let [pos (long (p-get parser :pos))
         ^String input (input* parser)
         len #?(:clj (.length input)
                :glj (count input)
@@ -1773,7 +1832,7 @@
   ([parser n]
    (when COUNT (count! :auto-detect))
    (let [^String input (input* parser)
-         pos (long @(:pos parser))
+         pos (long (p-get parser :pos))
          len #?(:clj (.length input)
                 :glj (count input)
                 :lg (count input))
@@ -1854,28 +1913,28 @@
   (let [input (if (or (empty? input) (str/ends-with? input "\n"))
                 input
                 (str input "\n"))]
-    (vreset! (:input parser) input)
+    (p-set! parser :input input)
     #?(:glj (let [chars (vec input)]
-              (vreset! (:chars parser) chars)
-              (vreset! (:offsets parser)
+              (p-set! parser :chars chars)
+              (p-set! parser :offsets
                        (when (not= (go/len input) (count chars))
                          (byte-offsets chars)))))
-    (vreset! (:end parser) (count input))
-    (vreset! (:pos parser) 0)
-    (vreset! (:state parser) [])
-    (vreset! (:memo parser) (new-memo))
-    (let [receiver @(:receiver parser)
+    (p-set! parser :end (count input))
+    (p-set! parser :pos 0)
+    (p-set! parser :state nil)
+    (p-set! parser :memo (new-memo))
+    (let [receiver (p-get parser :receiver)
           {:keys [prefixes all-roots base-roots]} (cb-dispatch receiver)]
-      (vreset! (:cb-chains parser) prefixes)
-      (vreset! (:cb-roots-all parser) all-roots)
-      (vreset! (:cb-roots-base parser) base-roots)
-      (vreset! (:cb-roots parser)
+      (p-set! parser :cb-chains prefixes)
+      (p-set! parser :cb-roots-all all-roots)
+      (p-set! parser :cb-roots-base base-roots)
+      (p-set! parser :cb-roots
                (if (some-> (:in-scalar receiver) deref)
                  all-roots
                  base-roots)))
 
     (when TRACE
-      (vreset! (:trace-on parser) (not (trace-start parser))))
+      (p-set! parser :trace-on (not (trace-start parser))))
 
     (let [grammar @grammar-top]
       (try
@@ -1883,7 +1942,7 @@
           (trace-flush parser)
           (when-not ok
             (throw (ex-info "Parser failed" {})))
-          (when (< @(:pos parser) @(:end parser))
+          (when (< (p-get parser :pos) (p-get parser :end))
             (throw (ex-info "Parser finished before end of input" {})))
           true)
         (catch #?(:clj Exception :glj go/any :lg Exception) e

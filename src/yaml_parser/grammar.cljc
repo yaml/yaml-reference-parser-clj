@@ -1072,42 +1072,36 @@
 ;; s-indent(n) ::=
 ;;   s-space{n}
 (def s_indent
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_indent"
       (fn s_indent-fn [parser n]
         (when DEBUG (debug-rule "s_indent", n))
-        (or (get @cache [n])
-            (let [body
-  (p/chars-rep parser n, n, [0x20 0x20])]
-              (vswap! cache assoc [n] body)
-              body)))
+        (or (p/body-get cache n)
+            (p/body-put! cache n
+  (p/chars-rep parser n, n, [0x20 0x20]))))
       nil)))
 ;; [064]
 ;; s-indent(<n) ::=
 ;;   s-space{m} <where_m_<_n>
 (def s_indent_lt
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_indent_lt"
       (fn s_indent_lt-fn [parser n]
         (when DEBUG (debug-rule "s_indent_lt", n))
-        (or (get @cache [n])
-            (let [body (p/indent-cmp parser (pos? n))]
-              (vswap! cache assoc [n] body)
-              body)))
+        (or (p/body-get cache n)
+            (p/body-put! cache n (p/indent-cmp parser (pos? n)))))
       nil)))
 
 ;; [065]
 ;; s-indent(<=n) ::=
 ;;   s-space{m} <where_m_<=_n>
 (def s_indent_le
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_indent_le"
       (fn s_indent_le-fn [parser n]
         (when DEBUG (debug-rule "s_indent_le", n))
-        (or (get @cache [n])
-            (let [body (p/indent-cmp parser (not (neg? n)))]
-              (vswap! cache assoc [n] body)
-              body)))
+        (or (p/body-get cache n)
+            (p/body-put! cache n (p/indent-cmp parser (not (neg? n))))))
       nil)))
 
 ;; [066]
@@ -1128,12 +1122,12 @@
 ;;   ( c = flow-out => s-flow-line-prefix(n) )
 ;;   ( c = flow-in => s-flow-line-prefix(n) )
 (def s_line_prefix
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_line_prefix"
       (fn s_line_prefix-fn [parser n c]
         (when DEBUG (debug-rule "s_line_prefix", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/case-at parser
      c,
     {
@@ -1142,35 +1136,31 @@
       "flow-in" [s_flow_line_prefix, n],
       "flow-out" [s_flow_line_prefix, n],
     }
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [068]
 ;; s-block-line-prefix(n) ::=
 ;;   s-indent(n)
 (def s_block_line_prefix
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_block_line_prefix"
       (fn s_block_line_prefix-fn [parser n]
         (when DEBUG (debug-rule "s_block_line_prefix", n))
-        (or (get @cache [n])
-            (let [body
-  [s_indent, n]]
-              (vswap! cache assoc [n] body)
-              body)))
+        (or (p/body-get cache n)
+            (p/body-put! cache n
+  [s_indent, n])))
       nil)))
 ;; [069]
 ;; s-flow-line-prefix(n) ::=
 ;;   s-indent(n)
 ;;   s-separate-in-line?
 (def s_flow_line_prefix
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_flow_line_prefix"
       (fn s_flow_line_prefix-fn [parser n]
         (when DEBUG (debug-rule "s_flow_line_prefix", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [s_indent, n],
     (p/rep parser
@@ -1178,41 +1168,37 @@
       1,
       s_separate_in_line
     )
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [070]
 ;; l-empty(n,c) ::=
 ;;   ( s-line-prefix(n,c) | s-indent(<n) )
 ;;   b-as-line-feed
 (def l_empty
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_empty"
       (fn l_empty-fn [parser n c]
         (when DEBUG (debug-rule "l_empty", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      (p/any parser
        [s_line_prefix, n, c],
       [s_indent_lt, n]
     ),
     b_as_line_feed
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [071]
 ;; b-l-trimmed(n,c) ::=
 ;;   b-non-content l-empty(n,c)+
 (def b_l_trimmed
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "b_l_trimmed"
       (fn b_l_trimmed-fn [parser n c]
         (when DEBUG (debug-rule "b_l_trimmed", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      b_non_content,
     (p/rep parser
@@ -1220,9 +1206,7 @@
       nil,
       [l_empty, n, c]
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [072]
 ;; b-as-space ::=
@@ -1240,18 +1224,16 @@
 ;; b-l-folded(n,c) ::=
 ;;   b-l-trimmed(n,c) | b-as-space
 (def b_l_folded
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "b_l_folded"
       (fn b_l_folded-fn [parser n c]
         (when DEBUG (debug-rule "b_l_folded", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/any parser
      [b_l_trimmed, n, c],
     b_as_space
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [074]
 ;; s-flow-folded(n) ::=
@@ -1259,12 +1241,12 @@
 ;;   b-l-folded(n,flow-in)
 ;;   s-flow-line-prefix(n)
 (def s_flow_folded
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_flow_folded"
       (fn s_flow_folded-fn [parser n]
         (when DEBUG (debug-rule "s_flow_folded", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      (p/rep parser
        0,
@@ -1273,9 +1255,7 @@
     ),
     [b_l_folded, n, "flow-in"],
     [s_flow_line_prefix, n]
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [075]
 ;; c-nb-comment-text ::=
@@ -1378,12 +1358,12 @@
 ;;   ( c = block-key => s-separate-in-line )
 ;;   ( c = flow-key => s-separate-in-line )
 (def s_separate
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_separate"
       (fn s_separate-fn [parser n c]
         (when DEBUG (debug-rule "s_separate", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/case-at parser
      c,
     {
@@ -1394,9 +1374,7 @@
       "flow-key" s_separate_in_line,
       "flow-out" [s_separate_lines, n],
     }
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [081]
 ;; s-separate-lines(n) ::=
@@ -1404,14 +1382,13 @@
 ;;   s-flow-line-prefix(n) )
 ;;   | s-separate-in-line
 (def s_separate_lines
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_separate_lines"
       (fn s_separate_lines-fn [parser n]
         (when DEBUG (debug-rule "s_separate_lines", n))
-        (or (get @cache [n])
-            (let [body (p/sep-lines parser n [0x9 0x9 0x20 0x7E 0x85 0x85 0xA0 0xD7FF 0xE000 0xFEFE 0xFF00 0xFFFD 0x10000 0x10FFFF])]
-              (vswap! cache assoc [n] body)
-              body)))
+        (or (p/body-get cache n)
+            (p/body-put! cache n
+              (p/sep-lines parser n [0x9 0x9 0x20 0x7E 0x85 0x85 0xA0 0xD7FF 0xE000 0xFEFE 0xFF00 0xFFFD 0x10000 0x10FFFF]))))
       nil)))
 ;; [082]
 ;; l-directive ::=
@@ -1689,14 +1666,14 @@
 ;;   | ( c-ns-anchor-property
 ;;   ( s-separate(n,c) c-ns-tag-property )? )
 (def c_ns_properties
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (p/gate*
      (name* "c_ns_properties"
        (fn c_ns_properties-fn [parser n c]
          (when DEBUG (debug-rule "c_ns_properties", n, c))
          (if (p/ahead? parser [0x21 0x21 0x26 0x26])
-           (or (get @cache [n c])
-               (let [body
+           (or (p/body-get cache n c)
+               (p/body-put! cache n c
   (p/any parser
      (p/all parser
        c_ns_tag_property,
@@ -1718,9 +1695,7 @@
           c_ns_tag_property
         ))
     )
-  )]
-                 (vswap! cache assoc [n c] body)
-                 body))
+  )))
            false))
        nil)
      (fn [parser] (p/ahead? parser [0x21 0x21 0x26 0x26])))))
@@ -1931,12 +1906,12 @@
 ;;   '"' nb-double-text(n,c)
 ;;   '"'
 (def c_double_quoted
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_double_quoted"
       (fn c_double_quoted-fn [parser n c]
         (when DEBUG (debug-rule "c_double_quoted", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      (p/chr parser
        "\""
@@ -1945,9 +1920,7 @@
     (p/chr parser
        "\""
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [110]
 ;; nb-double-text(n,c) ::=
@@ -1956,12 +1929,12 @@
 ;;   ( c = block-key => nb-double-one-line )
 ;;   ( c = flow-key => nb-double-one-line )
 (def nb_double_text
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "nb_double_text"
       (fn nb_double_text-fn [parser n c]
         (when DEBUG (debug-rule "nb_double_text", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/case-at parser
      c,
     {
@@ -1970,9 +1943,7 @@
       "flow-key" nb_double_one_line,
       "flow-out" [nb_double_multi_line, n],
     }
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [111]
 ;; nb-double-one-line ::=
@@ -1994,12 +1965,12 @@
 ;;   b-non-content
 ;;   l-empty(n,flow-in)* s-flow-line-prefix(n)
 (def s_double_escaped
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_double_escaped"
       (fn s_double_escaped-fn [parser n]
         (when DEBUG (debug-rule "s_double_escaped", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      (p/rep parser
        0,
@@ -2016,26 +1987,22 @@
       [l_empty, n, "flow-in"]
     ),
     [s_flow_line_prefix, n]
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [113]
 ;; s-double-break(n) ::=
 ;;   s-double-escaped(n) | s-flow-folded(n)
 (def s_double_break
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_double_break"
       (fn s_double_break-fn [parser n]
         (when DEBUG (debug-rule "s_double_break", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/any parser
      [s_double_escaped, n],
     [s_flow_folded, n]
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [114]
 ;; nb-ns-double-in-line ::=
@@ -2057,12 +2024,12 @@
 ;;   ( ns-double-char nb-ns-double-in-line
 ;;   ( s-double-next-line(n) | s-white* ) )?
 (def s_double_next_line
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_double_next_line"
       (fn s_double_next_line-fn [parser n]
         (when DEBUG (debug-rule "s_double_next_line", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [s_double_break, n],
     (p/rep parser
@@ -2080,21 +2047,19 @@
           )
         )
       ))
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [116]
 ;; nb-double-multi-line(n) ::=
 ;;   nb-ns-double-in-line
 ;;   ( s-double-next-line(n) | s-white* )
 (def nb_double_multi_line
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "nb_double_multi_line"
       (fn nb_double_multi_line-fn [parser n]
         (when DEBUG (debug-rule "nb_double_multi_line", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      nb_ns_double_in_line,
     (p/any parser
@@ -2105,9 +2070,7 @@
         s_white
       )
     )
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [117]
 ;; c-quoted-quote ::=
@@ -2163,12 +2126,12 @@
 ;;   ''' nb-single-text(n,c)
 ;;   '''
 (def c_single_quoted
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_single_quoted"
       (fn c_single_quoted-fn [parser n c]
         (when DEBUG (debug-rule "c_single_quoted", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      (p/chr parser
        "'"
@@ -2177,9 +2140,7 @@
     (p/chr parser
        "'"
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [121]
 ;; nb-single-text(n,c) ::=
@@ -2188,12 +2149,12 @@
 ;;   ( c = block-key => nb-single-one-line )
 ;;   ( c = flow-key => nb-single-one-line )
 (def nb_single_text
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "nb_single_text"
       (fn nb_single_text-fn [parser n c]
         (when DEBUG (debug-rule "nb_single_text", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/case-at parser
      c,
     {
@@ -2202,9 +2163,7 @@
       "flow-key" nb_single_one_line,
       "flow-out" [nb_single_multi_line, n],
     }
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [122]
 ;; nb-single-one-line ::=
@@ -2236,12 +2195,12 @@
 ;;   ( ns-single-char nb-ns-single-in-line
 ;;   ( s-single-next-line(n) | s-white* ) )?
 (def s_single_next_line
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_single_next_line"
       (fn s_single_next_line-fn [parser n]
         (when DEBUG (debug-rule "s_single_next_line", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [s_flow_folded, n],
     (p/rep parser
@@ -2259,21 +2218,19 @@
           )
         )
       ))
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [125]
 ;; nb-single-multi-line(n) ::=
 ;;   nb-ns-single-in-line
 ;;   ( s-single-next-line(n) | s-white* )
 (def nb_single_multi_line
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "nb_single_multi_line"
       (fn nb_single_multi_line-fn [parser n]
         (when DEBUG (debug-rule "nb_single_multi_line", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      nb_ns_single_in_line,
     (p/any parser
@@ -2284,9 +2241,7 @@
         s_white
       )
     )
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [126]
 ;; ns-plain-first(c) ::=
@@ -2294,12 +2249,12 @@
 ;;   | ( ( '?' | ':' | '-' )
 ;;   <followed_by_an_ns-plain-safe(c)> )
 (def ns_plain_first
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_plain_first"
       (fn ns_plain_first-fn [parser c]
         (when DEBUG (debug-rule "ns_plain_first", c))
-        (or (get @cache [c])
-            (let [body
+        (or (p/body-get cache c)
+            (p/body-put! cache c
   (p/any parser
      (p/but parser
        ns_char,
@@ -2312,9 +2267,7 @@
         [ns_plain_safe, c]
       )
     )
-  )]
-              (vswap! cache assoc [c] body)
-              body)))
+  ))))
       nil)))
 ;; [127]
 ;; ns-plain-safe(c) ::=
@@ -2323,12 +2276,12 @@
 ;;   ( c = block-key => ns-plain-safe-out )
 ;;   ( c = flow-key => ns-plain-safe-in )
 (def ns_plain_safe
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_plain_safe"
       (fn ns_plain_safe-fn [parser c]
         (when DEBUG (debug-rule "ns_plain_safe", c))
-        (or (get @cache [c])
-            (let [body
+        (or (p/body-get cache c)
+            (p/body-put! cache c
   (p/case-at parser
      c,
     {
@@ -2337,9 +2290,7 @@
       "flow-key" ns_plain_safe_in,
       "flow-out" ns_plain_safe_out,
     }
-  )]
-              (vswap! cache assoc [c] body)
-              body)))
+  ))))
       nil)))
 ;; [128]
 ;; ns-plain-safe-out ::=
@@ -2374,12 +2325,12 @@
 ;;   | ( <an_ns-char_preceding> '#' )
 ;;   | ( ':' <followed_by_an_ns-plain-safe(c)> )
 (def ns_plain_char
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_plain_char"
       (fn ns_plain_char-fn [parser c]
         (when DEBUG (debug-rule "ns_plain_char", c))
-        (or (get @cache [c])
-            (let [body
+        (or (p/body-get cache c)
+            (p/body-put! cache c
   (p/any parser
      (p/but parser
        [ns_plain_safe, c],
@@ -2408,9 +2359,7 @@
         [ns_plain_safe, c]
       )
     )
-  )]
-              (vswap! cache assoc [c] body)
-              body)))
+  ))))
       nil)))
 ;; [131]
 ;; ns-plain(n,c) ::=
@@ -2419,12 +2368,12 @@
 ;;   ( c = block-key => ns-plain-one-line(c) )
 ;;   ( c = flow-key => ns-plain-one-line(c) )
 (def ns_plain
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_plain"
       (fn ns_plain-fn [parser n c]
         (when DEBUG (debug-rule "ns_plain", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/case-at parser
      c,
     {
@@ -2433,9 +2382,7 @@
       "flow-key" [ns_plain_one_line, c],
       "flow-out" [ns_plain_multi_line, n, c],
     }
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [132]
 ;; nb-ns-plain-in-line(c) ::=
@@ -2458,49 +2405,45 @@
 ;;   ns-plain-first(c)
 ;;   nb-ns-plain-in-line(c)
 (def ns_plain_one_line
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_plain_one_line"
       (fn ns_plain_one_line-fn [parser c]
         (when DEBUG (debug-rule "ns_plain_one_line", c))
-        (or (get @cache [c])
-            (let [body
+        (or (p/body-get cache c)
+            (p/body-put! cache c
   (p/all parser
      [ns_plain_first, c],
     [nb_ns_plain_in_line, c]
-  )]
-              (vswap! cache assoc [c] body)
-              body)))
+  ))))
       nil)))
 ;; [134]
 ;; s-ns-plain-next-line(n,c) ::=
 ;;   s-flow-folded(n)
 ;;   ns-plain-char(c) nb-ns-plain-in-line(c)
 (def s_ns_plain_next_line
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_ns_plain_next_line"
       (fn s_ns_plain_next_line-fn [parser n c]
         (when DEBUG (debug-rule "s_ns_plain_next_line", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      [s_flow_folded, n],
     [ns_plain_char, c],
     [nb_ns_plain_in_line, c]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [135]
 ;; ns-plain-multi-line(n,c) ::=
 ;;   ns-plain-one-line(c)
 ;;   s-ns-plain-next-line(n,c)*
 (def ns_plain_multi_line
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_plain_multi_line"
       (fn ns_plain_multi_line-fn [parser n c]
         (when DEBUG (debug-rule "ns_plain_multi_line", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      [ns_plain_one_line, c],
     (p/rep parser
@@ -2508,9 +2451,7 @@
       nil,
       [s_ns_plain_next_line, n, c]
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [136]
 ;; in-flow(c) ::=
@@ -2538,12 +2479,12 @@
 ;;   '[' s-separate(n,c)?
 ;;   ns-s-flow-seq-entries(n,in-flow(c))? ']'
 (def c_flow_sequence
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_flow_sequence"
       (fn c_flow_sequence-fn [parser n c]
         (when DEBUG (debug-rule "c_flow_sequence", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      (p/chr parser
        "["
@@ -2561,9 +2502,7 @@
     (p/chr parser
        "]"
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [138]
 ;; ns-s-flow-seq-entries(n,c) ::=
@@ -2572,12 +2511,12 @@
 ;;   ( ',' s-separate(n,c)?
 ;;   ns-s-flow-seq-entries(n,c)? )?
 (def ns_s_flow_seq_entries
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_s_flow_seq_entries"
       (fn ns_s_flow_seq_entries-fn [parser n c]
         (when DEBUG (debug-rule "ns_s_flow_seq_entries", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      [ns_flow_seq_entry, n, c],
     (p/rep parser
@@ -2603,38 +2542,34 @@
           [ns_s_flow_seq_entries, n, c]
         )
       ))
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [139]
 ;; ns-flow-seq-entry(n,c) ::=
 ;;   ns-flow-pair(n,c) | ns-flow-node(n,c)
 (def ns_flow_seq_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_flow_seq_entry"
       (fn ns_flow_seq_entry-fn [parser n c]
         (when DEBUG (debug-rule "ns_flow_seq_entry", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/any parser
      [ns_flow_pair, n, c],
     [ns_flow_node, n, c]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [140]
 ;; c-flow-mapping(n,c) ::=
 ;;   '{' s-separate(n,c)?
 ;;   ns-s-flow-map-entries(n,in-flow(c))? '}'
 (def c_flow_mapping
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_flow_mapping"
       (fn c_flow_mapping-fn [parser n c]
         (when DEBUG (debug-rule "c_flow_mapping", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      (p/chr parser
        "\u007B"
@@ -2652,9 +2587,7 @@
     (p/chr parser
        "\u007D"
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [141]
 ;; ns-s-flow-map-entries(n,c) ::=
@@ -2663,12 +2596,12 @@
 ;;   ( ',' s-separate(n,c)?
 ;;   ns-s-flow-map-entries(n,c)? )?
 (def ns_s_flow_map_entries
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_s_flow_map_entries"
       (fn ns_s_flow_map_entries-fn [parser n c]
         (when DEBUG (debug-rule "ns_s_flow_map_entries", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      [ns_flow_map_entry, n, c],
     (p/rep parser
@@ -2694,9 +2627,7 @@
           [ns_s_flow_map_entries, n, c]
         )
       ))
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [142]
 ;; ns-flow-map-entry(n,c) ::=
@@ -2704,12 +2635,12 @@
 ;;   ns-flow-map-explicit-entry(n,c) )
 ;;   | ns-flow-map-implicit-entry(n,c)
 (def ns_flow_map_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_flow_map_entry"
       (fn ns_flow_map_entry-fn [parser n c]
         (when DEBUG (debug-rule "ns_flow_map_entry", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/any parser
      (p/all parser
        (p/chr parser
@@ -2727,9 +2658,7 @@
       [ns_flow_map_explicit_entry, n, c]
     ),
     [ns_flow_map_implicit_entry, n, c]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [143]
 ;; ns-flow-map-explicit-entry(n,c) ::=
@@ -2737,21 +2666,19 @@
 ;;   | ( e-node
 ;;   e-node )
 (def ns_flow_map_explicit_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_flow_map_explicit_entry"
       (fn ns_flow_map_explicit_entry-fn [parser n c]
         (when DEBUG (debug-rule "ns_flow_map_explicit_entry", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/any parser
      [ns_flow_map_implicit_entry, n, c],
     (p/all parser
        e_node,
       e_node
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [144]
 ;; ns-flow-map-implicit-entry(n,c) ::=
@@ -2759,19 +2686,17 @@
 ;;   | c-ns-flow-map-empty-key-entry(n,c)
 ;;   | c-ns-flow-map-json-key-entry(n,c)
 (def ns_flow_map_implicit_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_flow_map_implicit_entry"
       (fn ns_flow_map_implicit_entry-fn [parser n c]
         (when DEBUG (debug-rule "ns_flow_map_implicit_entry", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/any parser
      [ns_flow_map_yaml_key_entry, n, c],
     [c_ns_flow_map_empty_key_entry, n, c],
     [c_ns_flow_map_json_key_entry, n, c]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [145]
 ;; ns-flow-map-yaml-key-entry(n,c) ::=
@@ -2780,12 +2705,12 @@
 ;;   c-ns-flow-map-separate-value(n,c) )
 ;;   | e-node )
 (def ns_flow_map_yaml_key_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_flow_map_yaml_key_entry"
       (fn ns_flow_map_yaml_key_entry-fn [parser n c]
         (when DEBUG (debug-rule "ns_flow_map_yaml_key_entry", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      [ns_flow_yaml_node, n, c],
     (p/any parser
@@ -2799,27 +2724,23 @@
       ),
       e_node
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [146]
 ;; c-ns-flow-map-empty-key-entry(n,c) ::=
 ;;   e-node
 ;;   c-ns-flow-map-separate-value(n,c)
 (def c_ns_flow_map_empty_key_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_ns_flow_map_empty_key_entry"
       (fn c_ns_flow_map_empty_key_entry-fn [parser n c]
         (when DEBUG (debug-rule "c_ns_flow_map_empty_key_entry", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      e_node,
     [c_ns_flow_map_separate_value, n, c]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [147]
 ;; c-ns-flow-map-separate-value(n,c) ::=
@@ -2827,12 +2748,12 @@
 ;;   ( ( s-separate(n,c) ns-flow-node(n,c) )
 ;;   | e-node )
 (def c_ns_flow_map_separate_value
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_ns_flow_map_separate_value"
       (fn c_ns_flow_map_separate_value-fn [parser n c]
         (when DEBUG (debug-rule "c_ns_flow_map_separate_value", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      (p/chr parser
        ":"
@@ -2848,9 +2769,7 @@
       ),
       e_node
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [148]
 ;; c-ns-flow-map-json-key-entry(n,c) ::=
@@ -2859,12 +2778,12 @@
 ;;   c-ns-flow-map-adjacent-value(n,c) )
 ;;   | e-node )
 (def c_ns_flow_map_json_key_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_ns_flow_map_json_key_entry"
       (fn c_ns_flow_map_json_key_entry-fn [parser n c]
         (when DEBUG (debug-rule "c_ns_flow_map_json_key_entry", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      [c_flow_json_node, n, c],
     (p/any parser
@@ -2878,9 +2797,7 @@
       ),
       e_node
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [149]
 ;; c-ns-flow-map-adjacent-value(n,c) ::=
@@ -2889,12 +2806,12 @@
 ;;   ns-flow-node(n,c) )
 ;;   | e-node )
 (def c_ns_flow_map_adjacent_value
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_ns_flow_map_adjacent_value"
       (fn c_ns_flow_map_adjacent_value-fn [parser n c]
         (when DEBUG (debug-rule "c_ns_flow_map_adjacent_value", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      (p/chr parser
        ":"
@@ -2910,9 +2827,7 @@
       ),
       e_node
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [150]
 ;; ns-flow-pair(n,c) ::=
@@ -2920,12 +2835,12 @@
 ;;   ns-flow-map-explicit-entry(n,c) )
 ;;   | ns-flow-pair-entry(n,c)
 (def ns_flow_pair
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_flow_pair"
       (fn ns_flow_pair-fn [parser n c]
         (when DEBUG (debug-rule "ns_flow_pair", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/any parser
      (p/all parser
        (p/chr parser
@@ -2943,9 +2858,7 @@
       [ns_flow_map_explicit_entry, n, c]
     ),
     [ns_flow_pair_entry, n, c]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [151]
 ;; ns-flow-pair-entry(n,c) ::=
@@ -2953,55 +2866,49 @@
 ;;   | c-ns-flow-map-empty-key-entry(n,c)
 ;;   | c-ns-flow-pair-json-key-entry(n,c)
 (def ns_flow_pair_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_flow_pair_entry"
       (fn ns_flow_pair_entry-fn [parser n c]
         (when DEBUG (debug-rule "ns_flow_pair_entry", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/any parser
      [ns_flow_pair_yaml_key_entry, n, c],
     [c_ns_flow_map_empty_key_entry, n, c],
     [c_ns_flow_pair_json_key_entry, n, c]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [152]
 ;; ns-flow-pair-yaml-key-entry(n,c) ::=
 ;;   ns-s-implicit-yaml-key(flow-key)
 ;;   c-ns-flow-map-separate-value(n,c)
 (def ns_flow_pair_yaml_key_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_flow_pair_yaml_key_entry"
       (fn ns_flow_pair_yaml_key_entry-fn [parser n c]
         (when DEBUG (debug-rule "ns_flow_pair_yaml_key_entry", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      [ns_s_implicit_yaml_key, "flow-key"],
     [c_ns_flow_map_separate_value, n, c]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [153]
 ;; c-ns-flow-pair-json-key-entry(n,c) ::=
 ;;   c-s-implicit-json-key(flow-key)
 ;;   c-ns-flow-map-adjacent-value(n,c)
 (def c_ns_flow_pair_json_key_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_ns_flow_pair_json_key_entry"
       (fn c_ns_flow_pair_json_key_entry-fn [parser n c]
         (when DEBUG (debug-rule "c_ns_flow_pair_json_key_entry", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      [c_s_implicit_json_key, "flow-key"],
     [c_ns_flow_map_adjacent_value, n, c]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [154]
 ;; ns-s-implicit-yaml-key(c) ::=
@@ -3009,12 +2916,12 @@
 ;;   s-separate-in-line?
 ;;   <at_most_1024_characters_altogether>
 (def ns_s_implicit_yaml_key
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_s_implicit_yaml_key"
       (fn ns_s_implicit_yaml_key-fn [parser c]
         (when DEBUG (debug-rule "ns_s_implicit_yaml_key", c))
-        (or (get @cache [c])
-            (let [body
+        (or (p/body-get cache c)
+            (p/body-put! cache c
   (p/all parser
      [ns_flow_yaml_node, nil, c],
     (p/rep parser
@@ -3022,9 +2929,7 @@
       1,
       s_separate_in_line
     )
-  )]
-              (vswap! cache assoc [c] body)
-              body)))
+  ))))
       nil)))
 ;; [155]
 ;; c-s-implicit-json-key(c) ::=
@@ -3032,14 +2937,14 @@
 ;;   s-separate-in-line?
 ;;   <at_most_1024_characters_altogether>
 (def c_s_implicit_json_key
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (p/gate*
      (name* "c_s_implicit_json_key"
        (fn c_s_implicit_json_key-fn [parser c]
          (when DEBUG (debug-rule "c_s_implicit_json_key", c))
          (if (p/ahead? parser [0x21 0x21 0x22 0x22 0x26 0x26 0x27 0x27 0x5B 0x5B 0x7B 0x7B])
-           (or (get @cache [c])
-               (let [body
+           (or (p/body-get cache c)
+               (p/body-put! cache c
   (p/all parser
      [c_flow_json_node, nil, c],
     (p/rep parser
@@ -3047,9 +2952,7 @@
       1,
       s_separate_in_line
     )
-  )]
-                 (vswap! cache assoc [c] body)
-                 body))
+  )))
            false))
        nil)
      (fn [parser] (p/ahead? parser [0x21 0x21 0x22 0x22 0x26 0x26 0x27 0x27 0x5B 0x5B 0x7B 0x7B])))))
@@ -3057,37 +2960,33 @@
 ;; ns-flow-yaml-content(n,c) ::=
 ;;   ns-plain(n,c)
 (def ns_flow_yaml_content
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_flow_yaml_content"
       (fn ns_flow_yaml_content-fn [parser n c]
         (when DEBUG (debug-rule "ns_flow_yaml_content", n, c))
-        (or (get @cache [n c])
-            (let [body
-  [ns_plain, n, c]]
-              (vswap! cache assoc [n c] body)
-              body)))
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
+  [ns_plain, n, c])))
       nil)))
 ;; [157]
 ;; c-flow-json-content(n,c) ::=
 ;;   c-flow-sequence(n,c) | c-flow-mapping(n,c)
 ;;   | c-single-quoted(n,c) | c-double-quoted(n,c)
 (def c_flow_json_content
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (p/gate*
      (name* "c_flow_json_content"
        (fn c_flow_json_content-fn [parser n c]
          (when DEBUG (debug-rule "c_flow_json_content", n, c))
          (if (p/ahead? parser [0x22 0x22 0x27 0x27 0x5B 0x5B 0x7B 0x7B])
-           (or (get @cache [n c])
-               (let [body
+           (or (p/body-get cache n c)
+               (p/body-put! cache n c
   (p/any parser
      [c_flow_sequence, n, c],
     [c_flow_mapping, n, c],
     [c_single_quoted, n, c],
     [c_double_quoted, n, c]
-  )]
-                 (vswap! cache assoc [n c] body)
-                 body))
+  )))
            false))
        nil)
      (fn [parser] (p/ahead? parser [0x22 0x22 0x27 0x27 0x5B 0x5B 0x7B 0x7B])))))
@@ -3095,18 +2994,16 @@
 ;; ns-flow-content(n,c) ::=
 ;;   ns-flow-yaml-content(n,c) | c-flow-json-content(n,c)
 (def ns_flow_content
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_flow_content"
       (fn ns_flow_content-fn [parser n c]
         (when DEBUG (debug-rule "ns_flow_content", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/any parser
      [ns_flow_yaml_content, n, c],
     [c_flow_json_content, n, c]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [159]
 ;; ns-flow-yaml-node(n,c) ::=
@@ -3117,12 +3014,12 @@
 ;;   ns-flow-yaml-content(n,c) )
 ;;   | e-scalar ) )
 (def ns_flow_yaml_node
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_flow_yaml_node"
       (fn ns_flow_yaml_node-fn [parser n c]
         (when DEBUG (debug-rule "ns_flow_yaml_node", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/any parser
      c_ns_alias_node,
     [ns_flow_yaml_content, n, c],
@@ -3136,9 +3033,7 @@
         e_scalar
       )
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [160]
 ;; c-flow-json-node(n,c) ::=
@@ -3146,12 +3041,12 @@
 ;;   s-separate(n,c) )?
 ;;   c-flow-json-content(n,c)
 (def c_flow_json_node
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_flow_json_node"
       (fn c_flow_json_node-fn [parser n c]
         (when DEBUG (debug-rule "c_flow_json_node", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/all parser
      (p/rep parser
        0,
@@ -3161,9 +3056,7 @@
         [s_separate, n, c]
       )),
     [c_flow_json_content, n, c]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [161]
 ;; ns-flow-node(n,c) ::=
@@ -3174,12 +3067,12 @@
 ;;   ns-flow-content(n,c) )
 ;;   | e-scalar ) )
 (def ns_flow_node
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_flow_node"
       (fn ns_flow_node-fn [parser n c]
         (when DEBUG (debug-rule "ns_flow_node", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/any parser
      c_ns_alias_node,
     [ns_flow_content, n, c],
@@ -3193,9 +3086,7 @@
         e_scalar
       )
     )
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [162]
 ;; c-b-block-header(m,t) ::=
@@ -3205,12 +3096,12 @@
 ;;   c-indentation-indicator(m) ) )
 ;;   s-b-comment
 (def c_b_block_header
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_b_block_header"
       (fn c_b_block_header-fn [parser n]
         (when DEBUG (debug-rule "c_b_block_header", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      (p/any parser
        (p/all parser
@@ -3239,21 +3130,19 @@
       )
     ),
     s_b_comment
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [163]
 ;; c-indentation-indicator(m) ::=
 ;;   ( ns-dec-digit => m = ns-dec-digit - x:30 )
 ;;   ( <empty> => m = auto-detect() )
 (def c_indentation_indicator
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_indentation_indicator"
       (fn c_indentation_indicator-fn [parser n]
         (when DEBUG (debug-rule "c_indentation_indicator", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/any parser
      (p/if* parser
        (p/rng parser
@@ -3274,9 +3163,7 @@
         [auto_detect, n]
       )
     )
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [164]
 ;; c-chomping-indicator(t) ::=
@@ -3324,12 +3211,12 @@
 ;;   ( t = clip => b-as-line-feed | <end_of_file> )
 ;;   ( t = keep => b-as-line-feed | <end_of_file> )
 (def b_chomped_last
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "b_chomped_last"
       (fn b_chomped_last-fn [parser t]
         (when DEBUG (debug-rule "b_chomped_last", t))
-        (or (get @cache [t])
-            (let [body
+        (or (p/body-get cache t)
+            (p/body-put! cache t
   (p/case-at parser
      t,
     {
@@ -3337,9 +3224,7 @@
       "keep" (p/any parser b_as_line_feed, (p/end-of-stream parser) ),
       "strip" (p/any parser b_non_content, (p/end-of-stream parser) ),
     }
-  )]
-              (vswap! cache assoc [t] body)
-              body)))
+  ))))
       nil)))
 ;; [166]
 ;; l-chomped-empty(n,t) ::=
@@ -3347,12 +3232,12 @@
 ;;   ( t = clip => l-strip-empty(n) )
 ;;   ( t = keep => l-keep-empty(n) )
 (def l_chomped_empty
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_chomped_empty"
       (fn l_chomped_empty-fn [parser n t]
         (when DEBUG (debug-rule "l_chomped_empty", n, t))
-        (or (get @cache [n t])
-            (let [body
+        (or (p/body-get cache n t)
+            (p/body-put! cache n t
   (p/case-at parser
      t,
     {
@@ -3360,21 +3245,19 @@
       "keep" [l_keep_empty, n],
       "strip" [l_strip_empty, n],
     }
-  )]
-              (vswap! cache assoc [n t] body)
-              body)))
+  ))))
       nil)))
 ;; [167]
 ;; l-strip-empty(n) ::=
 ;;   ( s-indent(<=n) b-non-content )*
 ;;   l-trail-comments(n)?
 (def l_strip_empty
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_strip_empty"
       (fn l_strip_empty-fn [parser n]
         (when DEBUG (debug-rule "l_strip_empty", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      (p/rep parser
        0,
@@ -3388,21 +3271,19 @@
       1,
       [l_trail_comments, n]
     )
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [168]
 ;; l-keep-empty(n) ::=
 ;;   l-empty(n,block-in)*
 ;;   l-trail-comments(n)?
 (def l_keep_empty
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_keep_empty"
       (fn l_keep_empty-fn [parser n]
         (when DEBUG (debug-rule "l_keep_empty", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      (p/rep parser
        0,
@@ -3414,9 +3295,7 @@
       1,
       [l_trail_comments, n]
     )
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [169]
 ;; l-trail-comments(n) ::=
@@ -3424,12 +3303,12 @@
 ;;   c-nb-comment-text b-comment
 ;;   l-comment*
 (def l_trail_comments
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_trail_comments"
       (fn l_trail_comments-fn [parser n]
         (when DEBUG (debug-rule "l_trail_comments", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [s_indent_lt, n],
     c_nb_comment_text,
@@ -3439,21 +3318,19 @@
       nil,
       l_comment
     )
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [170]
 ;; c-l+literal(n) ::=
 ;;   '|' c-b-block-header(m,t)
 ;;   l-literal-content(n+m,t)
 (def c_l_literal
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_l_literal"
       (fn c_l_literal-fn [parser n]
         (when DEBUG (debug-rule "c_l_literal", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      (p/chr parser
        "|"
@@ -3465,21 +3342,19 @@
       )
     ), (p/t parser
     )]
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [171]
 ;; l-nb-literal-text(n) ::=
 ;;   l-empty(n,block-in)*
 ;;   s-indent(n) nb-char+
 (def l_nb_literal_text
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_nb_literal_text"
       (fn l_nb_literal_text-fn [parser n]
         (when DEBUG (debug-rule "l_nb_literal_text", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      (p/rep parser
        0,
@@ -3489,27 +3364,23 @@
     [s_indent, n],
     (p/chars-rep parser 1, nil,
            [0x9 0x9 0x20 0x7E 0x85 0x85 0xA0 0xD7FF 0xE000 0xFEFE 0xFF00 0xFFFD 0x10000 0x10FFFF] "rep2")
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [172]
 ;; b-nb-literal-next(n) ::=
 ;;   b-as-line-feed
 ;;   l-nb-literal-text(n)
 (def b_nb_literal_next
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "b_nb_literal_next"
       (fn b_nb_literal_next-fn [parser n]
         (when DEBUG (debug-rule "b_nb_literal_next", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      b_as_line_feed,
     [l_nb_literal_text, n]
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [173]
 ;; l-literal-content(n,t) ::=
@@ -3518,12 +3389,12 @@
 ;;   b-chomped-last(t) )?
 ;;   l-chomped-empty(n,t)
 (def l_literal_content
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_literal_content"
       (fn l_literal_content-fn [parser n t]
         (when DEBUG (debug-rule "l_literal_content", n, t))
-        (or (get @cache [n t])
-            (let [body
+        (or (p/body-get cache n t)
+            (p/body-put! cache n t
   (p/all parser
      (p/rep parser
        0,
@@ -3538,21 +3409,19 @@
         [b_chomped_last, t]
       )),
     [l_chomped_empty, n, t]
-  )]
-              (vswap! cache assoc [n t] body)
-              body)))
+  ))))
       nil)))
 ;; [174]
 ;; c-l+folded(n) ::=
 ;;   '>' c-b-block-header(m,t)
 ;;   l-folded-content(n+m,t)
 (def c_l_folded
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_l_folded"
       (fn c_l_folded-fn [parser n]
         (when DEBUG (debug-rule "c_l_folded", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      (p/chr parser
        ">"
@@ -3564,41 +3433,37 @@
       )
     ), (p/t parser
     )]
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [175]
 ;; s-nb-folded-text(n) ::=
 ;;   s-indent(n) ns-char
 ;;   nb-char*
 (def s_nb_folded_text
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_nb_folded_text"
       (fn s_nb_folded_text-fn [parser n]
         (when DEBUG (debug-rule "s_nb_folded_text", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [s_indent, n],
     ns_char,
     (p/chars-rep parser 0, nil,
            [0x9 0x9 0x20 0x7E 0x85 0x85 0xA0 0xD7FF 0xE000 0xFEFE 0xFF00 0xFFFD 0x10000 0x10FFFF] "rep")
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [176]
 ;; l-nb-folded-lines(n) ::=
 ;;   s-nb-folded-text(n)
 ;;   ( b-l-folded(n,block-in) s-nb-folded-text(n) )*
 (def l_nb_folded_lines
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_nb_folded_lines"
       (fn l_nb_folded_lines-fn [parser n]
         (when DEBUG (debug-rule "l_nb_folded_lines", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [s_nb_folded_text, n],
     (p/rep parser
@@ -3608,41 +3473,37 @@
          [b_l_folded, n, "block-in"],
         [s_nb_folded_text, n]
       ))
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [177]
 ;; s-nb-spaced-text(n) ::=
 ;;   s-indent(n) s-white
 ;;   nb-char*
 (def s_nb_spaced_text
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_nb_spaced_text"
       (fn s_nb_spaced_text-fn [parser n]
         (when DEBUG (debug-rule "s_nb_spaced_text", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [s_indent, n],
     s_white,
     (p/chars-rep parser 0, nil,
            [0x9 0x9 0x20 0x7E 0x85 0x85 0xA0 0xD7FF 0xE000 0xFEFE 0xFF00 0xFFFD 0x10000 0x10FFFF] "rep")
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [178]
 ;; b-l-spaced(n) ::=
 ;;   b-as-line-feed
 ;;   l-empty(n,block-in)*
 (def b_l_spaced
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "b_l_spaced"
       (fn b_l_spaced-fn [parser n]
         (when DEBUG (debug-rule "b_l_spaced", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      b_as_line_feed,
     (p/rep parser
@@ -3650,21 +3511,19 @@
       nil,
       [l_empty, n, "block-in"]
     )
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [179]
 ;; l-nb-spaced-lines(n) ::=
 ;;   s-nb-spaced-text(n)
 ;;   ( b-l-spaced(n) s-nb-spaced-text(n) )*
 (def l_nb_spaced_lines
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_nb_spaced_lines"
       (fn l_nb_spaced_lines-fn [parser n]
         (when DEBUG (debug-rule "l_nb_spaced_lines", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [s_nb_spaced_text, n],
     (p/rep parser
@@ -3674,21 +3533,19 @@
          [b_l_spaced, n],
         [s_nb_spaced_text, n]
       ))
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [180]
 ;; l-nb-same-lines(n) ::=
 ;;   l-empty(n,block-in)*
 ;;   ( l-nb-folded-lines(n) | l-nb-spaced-lines(n) )
 (def l_nb_same_lines
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_nb_same_lines"
       (fn l_nb_same_lines-fn [parser n]
         (when DEBUG (debug-rule "l_nb_same_lines", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      (p/rep parser
        0,
@@ -3699,21 +3556,19 @@
        [l_nb_folded_lines, n],
       [l_nb_spaced_lines, n]
     )
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [181]
 ;; l-nb-diff-lines(n) ::=
 ;;   l-nb-same-lines(n)
 ;;   ( b-as-line-feed l-nb-same-lines(n) )*
 (def l_nb_diff_lines
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_nb_diff_lines"
       (fn l_nb_diff_lines-fn [parser n]
         (when DEBUG (debug-rule "l_nb_diff_lines", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [l_nb_same_lines, n],
     (p/rep parser
@@ -3723,9 +3578,7 @@
          b_as_line_feed,
         [l_nb_same_lines, n]
       ))
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [182]
 ;; l-folded-content(n,t) ::=
@@ -3733,12 +3586,12 @@
 ;;   b-chomped-last(t) )?
 ;;   l-chomped-empty(n,t)
 (def l_folded_content
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_folded_content"
       (fn l_folded_content-fn [parser n t]
         (when DEBUG (debug-rule "l_folded_content", n, t))
-        (or (get @cache [n t])
-            (let [body
+        (or (p/body-get cache n t)
+            (p/body-put! cache n t
   (p/all parser
      (p/rep parser
        0,
@@ -3748,9 +3601,7 @@
         [b_chomped_last, t]
       )),
     [l_chomped_empty, n, t]
-  )]
-              (vswap! cache assoc [n t] body)
-              body)))
+  ))))
       nil)))
 ;; [183]
 ;; l+block-sequence(n) ::=
@@ -3758,14 +3609,17 @@
 ;;   c-l-block-seq-entry(n+m) )+
 ;;   <for_some_fixed_auto-detected_m_>_0>
 (def l_block_sequence
-  (name* "l_block_sequence"
-    (fn l_block_sequence-fn [parser n]
+  (let [cache (p/body-cache)]
+    (name* "l_block_sequence"
+      (fn l_block_sequence-fn [parser n]
   ;; m must be > 0 (JS treats 0 as falsy, Clojure doesn't)
   (let [m (p/call parser [auto_detect_indent, n] "number")]
     (if (and m (pos? m))
     (do
-      (when DEBUG (debug-rule "l_block_sequence", n))
-    (p/all parser
+        (when DEBUG (debug-rule "l_block_sequence", n))
+        (or (p/body-get cache n m)
+            (p/body-put! cache n m
+  (p/all parser
      (p/rep parser
        1,
       nil,
@@ -3773,23 +3627,22 @@
          [s_indent, (+ n m)],
         [c_l_block_seq_entry, (+ n m)]
       ))
-  ))
+  ))))
       false)))
-    nil))
-
+      nil)))
 ;; [184]
 ;; c-l-block-seq-entry(n) ::=
 ;;   '-' <not_followed_by_an_ns-char>
 ;;   s-l+block-indented(n,block-in)
 (def c_l_block_seq_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (p/gate*
      (name* "c_l_block_seq_entry"
        (fn c_l_block_seq_entry-fn [parser n]
          (when DEBUG (debug-rule "c_l_block_seq_entry", n))
          (if (p/ahead? parser [0x2D 0x2D])
-           (or (get @cache [n])
-               (let [body
+           (or (p/body-get cache n)
+               (p/body-put! cache n
   (p/all parser
      (p/chr parser
        "-"
@@ -3799,9 +3652,7 @@
       ns_char
     ),
     [s_l_block_indented, n, "block-in"]
-  )]
-                 (vswap! cache assoc [n] body)
-                 body))
+  )))
            false))
        nil)
      (fn [parser] (p/ahead? parser [0x2D 0x2D])))))
@@ -3813,11 +3664,14 @@
 ;;   | s-l+block-node(n,c)
 ;;   | ( e-node s-l-comments )
 (def s_l_block_indented
-  (name* "s_l_block_indented"
-    (fn s_l_block_indented-fn [parser n c]
+  (let [cache (p/body-cache)]
+    (name* "s_l_block_indented"
+      (fn s_l_block_indented-fn [parser n c]
   (let [m (p/call parser [auto_detect_indent, n] "number")]
-      (when DEBUG (debug-rule "s_l_block_indented", n, c))
-    (p/any parser
+        (when DEBUG (debug-rule "s_l_block_indented", n, c))
+        (or (p/body-get cache n c m)
+            (p/body-put! cache n c m
+  (p/any parser
      (p/all parser
        [s_indent, m],
       (p/any parser
@@ -3830,20 +3684,19 @@
        e_node,
       s_l_comments
     )
-  )))
-    nil))
-
+  )))))
+      nil)))
 ;; [186]
 ;; ns-l-compact-sequence(n) ::=
 ;;   c-l-block-seq-entry(n)
 ;;   ( s-indent(n) c-l-block-seq-entry(n) )*
 (def ns_l_compact_sequence
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_l_compact_sequence"
       (fn ns_l_compact_sequence-fn [parser n]
         (when DEBUG (debug-rule "ns_l_compact_sequence", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [c_l_block_seq_entry, n],
     (p/rep parser
@@ -3853,9 +3706,7 @@
          [s_indent, n],
         [c_l_block_seq_entry, n]
       ))
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [187]
 ;; l+block-mapping(n) ::=
@@ -3863,14 +3714,17 @@
 ;;   ns-l-block-map-entry(n+m) )+
 ;;   <for_some_fixed_auto-detected_m_>_0>
 (def l_block_mapping
-  (name* "l_block_mapping"
-    (fn l_block_mapping-fn [parser n]
+  (let [cache (p/body-cache)]
+    (name* "l_block_mapping"
+      (fn l_block_mapping-fn [parser n]
   ;; m must be > 0 (JS treats 0 as falsy, Clojure doesn't)
   (let [m (p/call parser [auto_detect_indent, n] "number")]
     (if (and m (pos? m))
     (do
-      (when DEBUG (debug-rule "l_block_mapping", n))
-    (p/all parser
+        (when DEBUG (debug-rule "l_block_mapping", n))
+        (or (p/body-get cache n m)
+            (p/body-put! cache n m
+  (p/all parser
      (p/rep parser
        1,
       nil,
@@ -3878,27 +3732,24 @@
          [s_indent, (+ n m)],
         [ns_l_block_map_entry, (+ n m)]
       ))
-  ))
+  ))))
       false)))
-    nil))
-
+      nil)))
 ;; [188]
 ;; ns-l-block-map-entry(n) ::=
 ;;   c-l-block-map-explicit-entry(n)
 ;;   | ns-l-block-map-implicit-entry(n)
 (def ns_l_block_map_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_l_block_map_entry"
       (fn ns_l_block_map_entry-fn [parser n]
         (when DEBUG (debug-rule "ns_l_block_map_entry", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/any parser
      [c_l_block_map_explicit_entry, n],
     [ns_l_block_map_implicit_entry, n]
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [189]
 ;; c-l-block-map-explicit-entry(n) ::=
@@ -3906,23 +3757,21 @@
 ;;   ( l-block-map-explicit-value(n)
 ;;   | e-node )
 (def c_l_block_map_explicit_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (p/gate*
      (name* "c_l_block_map_explicit_entry"
        (fn c_l_block_map_explicit_entry-fn [parser n]
          (when DEBUG (debug-rule "c_l_block_map_explicit_entry", n))
          (if (p/ahead? parser [0x3F 0x3F])
-           (or (get @cache [n])
-               (let [body
+           (or (p/body-get cache n)
+               (p/body-put! cache n
   (p/all parser
      [c_l_block_map_explicit_key, n],
     (p/any parser
        [l_block_map_explicit_value, n],
       e_node
     )
-  )]
-                 (vswap! cache assoc [n] body)
-                 body))
+  )))
            false))
        nil)
      (fn [parser] (p/ahead? parser [0x3F 0x3F])))))
@@ -3931,12 +3780,12 @@
 ;;   '?'
 ;;   s-l+block-indented(n,block-out)
 (def c_l_block_map_explicit_key
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_l_block_map_explicit_key"
       (fn c_l_block_map_explicit_key-fn [parser n]
         (when DEBUG (debug-rule "c_l_block_map_explicit_key", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      (p/chr parser
        "?"
@@ -3950,30 +3799,26 @@
       )
     ),
     [s_l_block_indented, n, "block-out"]
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [191]
 ;; l-block-map-explicit-value(n) ::=
 ;;   s-indent(n)
 ;;   ':' s-l+block-indented(n,block-out)
 (def l_block_map_explicit_value
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "l_block_map_explicit_value"
       (fn l_block_map_explicit_value-fn [parser n]
         (when DEBUG (debug-rule "l_block_map_explicit_value", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [s_indent, n],
     (p/chr parser
        ":"
     ),
     [s_l_block_indented, n, "block-out"]
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [192]
 ;; ns-l-block-map-implicit-entry(n) ::=
@@ -3982,21 +3827,19 @@
 ;;   | e-node )
 ;;   c-l-block-map-implicit-value(n)
 (def ns_l_block_map_implicit_entry
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_l_block_map_implicit_entry"
       (fn ns_l_block_map_implicit_entry-fn [parser n]
         (when DEBUG (debug-rule "ns_l_block_map_implicit_entry", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      (p/any parser
        ns_s_block_map_implicit_key,
       e_node
     ),
     [c_l_block_map_implicit_value, n]
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [193]
 ;; ns-s-block-map-implicit-key ::=
@@ -4020,12 +3863,12 @@
 ;;   s-l+block-node(n,block-out)
 ;;   | ( e-node s-l-comments ) )
 (def c_l_block_map_implicit_value
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "c_l_block_map_implicit_value"
       (fn c_l_block_map_implicit_value-fn [parser n]
         (when DEBUG (debug-rule "c_l_block_map_implicit_value", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      (p/chr parser
        ":"
@@ -4037,21 +3880,19 @@
         s_l_comments
       )
     )
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [195]
 ;; ns-l-compact-mapping(n) ::=
 ;;   ns-l-block-map-entry(n)
 ;;   ( s-indent(n) ns-l-block-map-entry(n) )*
 (def ns_l_compact_mapping
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "ns_l_compact_mapping"
       (fn ns_l_compact_mapping-fn [parser n]
         (when DEBUG (debug-rule "ns_l_compact_mapping", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [ns_l_block_map_entry, n],
     (p/rep parser
@@ -4061,62 +3902,54 @@
          [s_indent, n],
         [ns_l_block_map_entry, n]
       ))
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [196]
 ;; s-l+block-node(n,c) ::=
 ;;   s-l+block-in-block(n,c) | s-l+flow-in-block(n)
 (def s_l_block_node
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_l_block_node"
       (fn s_l_block_node-fn [parser n c]
         (when DEBUG (debug-rule "s_l_block_node", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/any parser
      [s_l_block_in_block, n, c],
     [s_l_flow_in_block, n]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [197]
 ;; s-l+flow-in-block(n) ::=
 ;;   s-separate(n+1,flow-out)
 ;;   ns-flow-node(n+1,flow-out) s-l-comments
 (def s_l_flow_in_block
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_l_flow_in_block"
       (fn s_l_flow_in_block-fn [parser n]
         (when DEBUG (debug-rule "s_l_flow_in_block", n))
-        (or (get @cache [n])
-            (let [body
+        (or (p/body-get cache n)
+            (p/body-put! cache n
   (p/all parser
      [s_separate, (+ n 1), "flow-out"],
     [ns_flow_node, (+ n 1), "flow-out"],
     s_l_comments
-  )]
-              (vswap! cache assoc [n] body)
-              body)))
+  ))))
       nil)))
 ;; [198]
 ;; s-l+block-in-block(n,c) ::=
 ;;   s-l+block-scalar(n,c) | s-l+block-collection(n,c)
 (def s_l_block_in_block
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (name* "s_l_block_in_block"
       (fn s_l_block_in_block-fn [parser n c]
         (when DEBUG (debug-rule "s_l_block_in_block", n, c))
-        (or (get @cache [n c])
-            (let [body
+        (or (p/body-get cache n c)
+            (p/body-put! cache n c
   (p/any parser
      [s_l_block_scalar, n, c],
     [s_l_block_collection, n, c]
-  )]
-              (vswap! cache assoc [n c] body)
-              body)))
+  ))))
       nil)))
 ;; [199]
 ;; s-l+block-scalar(n,c) ::=
@@ -4124,14 +3957,14 @@
 ;;   ( c-ns-properties(n+1,c) s-separate(n+1,c) )?
 ;;   ( c-l+literal(n) | c-l+folded(n) )
 (def s_l_block_scalar
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (p/gate*
      (name* "s_l_block_scalar"
        (fn s_l_block_scalar-fn [parser n c]
          (when DEBUG (debug-rule "s_l_block_scalar", n, c))
          (if (p/ahead-skip? parser [0x21 0x21 0x26 0x26 0x3E 0x3E 0x7C 0x7C])
-           (or (get @cache [n c])
-               (let [body
+           (or (p/body-get cache n c)
+               (p/body-put! cache n c
   (p/all parser
      [s_separate, (+ n 1), c],
     (p/rep parser
@@ -4145,9 +3978,7 @@
        [c_l_literal, n],
       [c_l_folded, n]
     )
-  )]
-                 (vswap! cache assoc [n c] body)
-                 body))
+  )))
            false))
        nil)
      (fn [parser] (p/ahead-skip? parser [0x21 0x21 0x26 0x26 0x3E 0x3E 0x7C 0x7C])))))
@@ -4159,14 +3990,14 @@
 ;;   ( l+block-sequence(seq-spaces(n,c))
 ;;   | l+block-mapping(n) )
 (def s_l_block_collection
-  (let [cache (volatile! {})]
+  (let [cache (p/body-cache)]
     (p/gate*
      (name* "s_l_block_collection"
        (fn s_l_block_collection-fn [parser n c]
          (when DEBUG (debug-rule "s_l_block_collection", n, c))
          (if (p/ahead-inline? parser [0xA 0xA 0xD 0xD 0x21 0x21 0x23 0x23 0x26 0x26])
-           (or (get @cache [n c])
-               (let [body
+           (or (p/body-get cache n c)
+               (p/body-put! cache n c
   (p/all parser
      (p/rep parser
        0,
@@ -4193,9 +4024,7 @@
        [l_block_sequence, [seq_spaces, n, c]],
       [l_block_mapping, n]
     )
-  )]
-                 (vswap! cache assoc [n c] body)
-                 body))
+  )))
            false))
        nil)
      (fn [parser] (p/ahead-inline? parser [0xA 0xA 0xD 0xD 0x21 0x21 0x23 0x23 0x26 0x26])))))

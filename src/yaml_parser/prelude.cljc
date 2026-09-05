@@ -155,16 +155,151 @@
   (when (fn? f)
     (:trace (meta f))))
 
-;; Creates a named function by attaching the trace name plus the
-;; precomputed rule flags and memo id as metadata, so call and invoke
-;; read everything they need from one (meta f) lookup.
+;; name* wraps a rule function with its descriptor: the trace name plus
+;; the precomputed rule flags and memo id, which call and invoke read
+;; without any per-call lookup.
+;; A rule value on the JVM: the function plus its descriptor fields in
+;; one object. It is invoked through IFn with no argument seq (with-meta
+;; on a fn returns a RestFn that applies the fn through a seq on every
+;; call) and readable through IMeta for the trace and debug paths.
+;; Elsewhere the descriptor is the function metadata map.
+#?(:clj
+   (deftype Rule [^clojure.lang.IFn f trace name ^long flags memo-id
+                  leaf gate]
+     clojure.lang.Fn
+     clojure.lang.IFn
+     (invoke [_ a] (.invoke f a))
+     (invoke [_ a b] (.invoke f a b))
+     (invoke [_ a b c] (.invoke f a b c))
+     (applyTo [_ args] (.applyTo f args))
+     clojure.lang.IMeta
+     (meta [_] {:trace trace :name name :flags flags :memo-id memo-id
+                :leaf leaf :gate gate}))
+   :default nil)
+
+;; Mutable parser and receiver state. On the JVM the holders are
+;; records whose fields are volatiles and the p-get/p-set!/p-swap! and
+;; r-get/r-set!/r-swap! macros below read and write them through direct
+;; field access with no deref dispatch or keyword lookup; elsewhere the
+;; holders are plain maps of volatiles and the same macros expand to
+;; the keyword forms.
+#?(:clj
+   (defrecord Parser [receiver input chars offsets pos end state memo
+                      cb-roots cb-roots-all cb-roots-base cb-chains
+                      trace-num trace-line trace-on trace-off trace-info])
+   :default nil)
+
+#?(:clj
+   (defrecord Receiver [scalar-mode-rules events cache anchor tag tag-map
+                        tag-handle document-start document-end parser
+                        in-scalar first callback callbacks])
+   :default nil)
+
+#?(:clj
+   (do
+     (defn- vol-field
+       "Form reading the volatile in field of the record holder, typed."
+       [cls holder field]
+       (with-meta (list (symbol (str ".-" (name field)))
+                        (with-meta holder {:tag cls}))
+                  {:tag 'clojure.lang.Volatile}))
+
+     (defn- vol-get-form [cls holder field]
+       (let [h (gensym "h")]
+         `(let [~h ~holder] (.deref ~(vol-field cls h field)))))
+
+     (defn- vol-set-form [cls holder field val]
+       (let [h (gensym "h")]
+         `(let [~h ~holder] (.reset ~(vol-field cls h field) ~val))))
+
+     (defn- vol-swap-form [cls holder field f args]
+       (let [h (gensym "h")
+             v (with-meta (gensym "v") {:tag 'clojure.lang.Volatile})]
+         `(let [~h ~holder
+                ~v ~(vol-field cls h field)]
+            (.reset ~v (~f (.deref ~v) ~@args)))))
+
+     (defmacro p-get [parser field]
+       (vol-get-form `Parser parser field))
+     (defmacro p-set! [parser field val]
+       (vol-set-form `Parser parser field val))
+     (defmacro p-swap! [parser field f & args]
+       (vol-swap-form `Parser parser field f args))
+     (defmacro r-get [receiver field]
+       (vol-get-form `Receiver receiver field))
+     (defmacro r-set! [receiver field val]
+       (vol-set-form `Receiver receiver field val))
+     (defmacro r-swap! [receiver field f & args]
+       (vol-swap-form `Receiver receiver field f args)))
+   :default
+   (do
+     (defmacro p-get [parser field] `(deref (~field ~parser)))
+     (defmacro p-set! [parser field val] `(vreset! (~field ~parser) ~val))
+     (defmacro p-swap! [parser field f & args]
+       `(vswap! (~field ~parser) ~f ~@args))
+     (defmacro r-get [receiver field] `(deref (~field ~receiver)))
+     (defmacro r-set! [receiver field val]
+       `(vreset! (~field ~receiver) ~val))
+     (defmacro r-swap! [receiver field f & args]
+       `(vswap! (~field ~receiver) ~f ~@args))))
+
 (defn name* [name func trace]
   (when COUNT (count! :name*))
   (let [t (or trace name)]
-    (with-meta func {:trace t
-                     :name name
-                     :flags (rule-flags t)
-                     :memo-id (get memo-rule-ids t)})))
+    #?(:clj (Rule. func t name (rule-flags t) (get memo-rule-ids t)
+                   nil nil)
+       :default (with-meta func {:trace t
+                                 :name name
+                                 :flags (rule-flags t)
+                                 :memo-id (get memo-rule-ids t)}))))
+
+;; Rule descriptor access for call and invoke. rule-of returns the
+;; descriptor of a rule value (nil for anything else) and the accessors
+;; read one field of it; on the JVM they inline to field reads.
+#?(:clj
+   (definline rule-of [f]
+     `(let [f# ~f] (when (instance? Rule f#) f#)))
+   :default
+   (defn rule-of [f] (meta f)))
+
+#?(:clj
+   (definline rule-trace [r] `(let [r# ~r] (.-trace ^Rule r#)))
+   :default
+   (defn rule-trace [r] (:trace r)))
+
+#?(:clj
+   (definline rule-bits [r] `(let [r# ~r] (.-flags ^Rule r#)))
+   :default
+   (defn rule-bits [r] (:flags r)))
+
+#?(:clj
+   (definline rule-memo-id [r] `(let [r# ~r] (.-memo-id ^Rule r#)))
+   :default
+   (defn rule-memo-id [r] (:memo-id r)))
+
+#?(:clj
+   (definline rule-leaf? [r] `(let [r# ~r] (.-leaf ^Rule r#)))
+   :default
+   (defn rule-leaf? [r] (:leaf r)))
+
+#?(:clj
+   (definline rule-gate [r] `(let [r# ~r] (.-gate ^Rule r#)))
+   :default
+   (defn rule-gate [r] (:gate r)))
+
+;; Mark a rule as a leaf matcher, or attach a lookahead gate (see
+;; leaf* and gate* in the parser namespace).
+(defn leaf-rule [f]
+  #?(:clj (let [^Rule r f]
+            (Rule. (.-f r) (.-trace r) (.-name r) (.-flags r)
+                   (.-memo-id r) true (.-gate r)))
+     :default (vary-meta f assoc :leaf true)))
+
+(defn gate-rule [f pred]
+  #?(:clj (let [^Rule r f]
+            (Rule. (.-f r) (.-trace r) (.-name r) (.-flags r)
+                   (.-memo-id r) (.-leaf r) pred))
+     :default (vary-meta f assoc :gate pred)))
 
 ;; Unicode helpers
 (defn from-code-point [cp]

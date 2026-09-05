@@ -363,14 +363,13 @@ defn gen-rule(spec nums comments classes name):
       # cached per n like the other args rules.
       str: |+
         ${comment}(def $rule-name-str
-          (let [cache (volatile! {})]
+          (let [cache (p/body-cache)]
             (name* "$rule-name-str"
               (fn ${rule-name-str}-fn [parser n]
                 (when DEBUG (debug-rule "$rule-name-str", n))
-                (or (get @cache [n])
-                    (let [body (p/sep-lines parser n [$(flat-ranges(classes.get('nb-char')))])]
-                      (vswap! cache assoc [n] body)
-                      body)))
+                (or (p/body-get cache n)
+                    (p/body-put! cache n
+                      (p/sep-lines parser n [$(flat-ranges(classes.get('nb-char')))]))))
               nil)))
     ranges:
       gen-class-rule:
@@ -415,39 +414,49 @@ defn gen-rule(spec nums comments classes name):
       # predicate runs per invocation, before the cached tree.
       str: |+
         ${comment}(def $rule-name-str
-          (let [cache (volatile! {})]
+          (let [cache (p/body-cache)]
             (p/gate*
              (name* "$rule-name-str"
                (fn ${rule-name-str}-fn $rule-args
                  (when DEBUG (debug-rule "$rule-name-str"$debug-args))
                  (if $gate
-                   (or (get @cache [$(args:joins)])
-                       (let [body
-        $rule-body]
-                         (vswap! cache assoc [$(args:joins)] body)
-                         body))
+                   (or (p/body-get cache $(args:joins))
+                       (p/body-put! cache $(args:joins)
+        $rule-body))
                    false))
                nil)
              (fn [parser] $gate))))
     cacheable:
       # Runtime args are embedded in the tree, so cache one tree per
-      # distinct argument vector (n is a small int or nil, c one of a
-      # few context strings).
+      # distinct argument set (n is a small int or nil, c one of a
+      # few context strings); see p/body-get for the key.
       str: |+
         ${comment}(def $rule-name-str
-          (let [cache (volatile! {})]
+          (let [cache (p/body-cache)]
             (name* "$rule-name-str"
               (fn ${rule-name-str}-fn $rule-args
                 (when DEBUG (debug-rule "$rule-name-str"$debug-args))
-                (or (get @cache [$(args:joins)])
-                    (let [body
-        $rule-body]
-                      (vswap! cache assoc [$(args:joins)] body)
-                      body)))
+                (or (p/body-get cache $(args:joins))
+                    (p/body-put! cache $(args:joins)
+        $rule-body)))
+              nil)))
+    setm != '':
+      # set-m rules evaluate auto-detect at call time; the tree then
+      # depends only on the args and the detected m, so it is cached
+      # per distinct (args, m) like the plain args rules.
+      str: |+
+        ${comment}(def $rule-name-str
+          (let [cache (p/body-cache)]
+            (name* "$rule-name-str"
+              (fn ${rule-name-str}-fn $rule-args$setm
+                (when DEBUG (debug-rule "$rule-name-str"$debug-args))
+                (or (p/body-get cache $(args:joins) m)
+                    (p/body-put! cache $(args:joins) m
+        $rule-body))$setm-close)
               nil)))
     else:
-      # set-m rules evaluate auto-detect at call time and flip rules
-      # execute at construction; both must rebuild per invocation.
+      # flip rules execute at construction and must rebuild per
+      # invocation.
       str: |+
         ${comment}(def $rule-name-str
           (name* "$rule-name-str"
@@ -459,14 +468,12 @@ defn gen-rule(spec nums comments classes name):
 defn gen-indent-cmp-rule(comment name consume):
   str: |+
     ${comment}(def $name
-      (let [cache (volatile! {})]
+      (let [cache (p/body-cache)]
         (name* "$name"
           (fn ${name}-fn [parser n]
             (when DEBUG (debug-rule "$name", n))
-            (or (get @cache [n])
-                (let [body (p/indent-cmp parser $consume)]
-                  (vswap! cache assoc [n] body)
-                  body)))
+            (or (p/body-get cache n)
+                (p/body-put! cache n (p/indent-cmp parser $consume))))
           nil)))
 
 defn gen-plain-in-line-rule(comment name classes):

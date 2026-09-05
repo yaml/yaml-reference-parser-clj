@@ -78,106 +78,107 @@
   #{"ns_char" "s_white" "l_empty"})
 
 (defn- set-scalar-mode! [receiver on]
-  (vreset! (:in-scalar receiver) on)
+  (r-set! receiver :in-scalar on)
   (when-let [parser (:parser receiver)]
     (when (map? parser)
-      (vreset! (:cb-roots parser)
-               @(if on (:cb-roots-all parser) (:cb-roots-base parser))))))
+      (p-set! parser :cb-roots (if on
+                                 (p-get parser :cb-roots-all)
+                                 (p-get parser :cb-roots-base))))))
 
 ;; Receiver state
 (defn make-receiver []
-  {:scalar-mode-rules scalar-mode-rules
-   :events (volatile! [])
-   :cache (volatile! [])
-   :anchor (volatile! nil)
-   :tag (volatile! nil)
-   :tag-map (volatile! {})
-   :tag-handle (volatile! nil)
-   :document-start (volatile! nil)
-   :document-end (volatile! nil)
-   :parser (volatile! nil)
-   :in-scalar (volatile! false)
-   :first (volatile! "")
-   :callback (volatile! nil)
-   :callbacks {}})
+  (let [fields {:scalar-mode-rules scalar-mode-rules
+                :events (volatile! [])
+                :cache (volatile! [])
+                :anchor (volatile! nil)
+                :tag (volatile! nil)
+                :tag-map (volatile! {})
+                :tag-handle (volatile! nil)
+                :document-start (volatile! nil)
+                :document-end (volatile! nil)
+                :parser (volatile! nil)
+                :in-scalar (volatile! false)
+                :first (volatile! "")
+                :callback (volatile! nil)
+                :callbacks {}}]
+    #?(:clj (map->Receiver fields) :default fields)))
 
 ;; Core receiver operations
 (defn send-event [receiver event]
-  (if-let [cb @(:callback receiver)]
+  (if-let [cb (r-get receiver :callback)]
     (cb event)
-    (vswap! (:events receiver) conj event)))
+    (r-swap! receiver :events conj event)))
 
 (defn add-event [receiver event]
-  (let [event (if (:event event)
-                (cond-> event
-                  @(:anchor receiver) (assoc :anchor @(:anchor receiver))
-                  @(:tag receiver) (assoc :tag @(:tag receiver)))
-                event)]
-    (when (:event event)
-      (vreset! (:anchor receiver) nil)
-      (vreset! (:tag receiver) nil))
+  (let [node? (:event event)
+        anchor (when node? (r-get receiver :anchor))
+        tag (when node? (r-get receiver :tag))
+        event (cond-> event
+                anchor (assoc :anchor anchor)
+                tag (assoc :tag tag))]
+    (when node?
+      (r-set! receiver :anchor nil)
+      (r-set! receiver :tag nil))
     (push-event receiver event)
     event))
 
 (defn push-event [receiver event]
-  (if (seq @(:cache receiver))
-    (vswap! (:cache receiver)
-           (fn [c]
-             (let [last-cache (peek c)]
-               (conj (pop c) (conj last-cache event)))))
-    (do
-      (when (and (:event event)
-                 (case (:event event)
-                   ("mapping_start" "sequence_start" "scalar") true
-                   false))
-        (check-document-start receiver))
-      (send-event receiver event))))
+  (let [cache (r-get receiver :cache)]
+    (if (pos? (count cache))
+      (r-set! receiver :cache (conj (pop cache) (conj (peek cache) event)))
+      (do
+        (when (and (:event event)
+                   (case (:event event)
+                     ("mapping_start" "sequence_start" "scalar") true
+                     false))
+          (check-document-start receiver))
+        (send-event receiver event)))))
 
 (defn cache-up
   ([receiver] (cache-up receiver nil))
   ([receiver event]
-   (vswap! (:cache receiver) conj [])
+   (r-swap! receiver :cache conj [])
    (when event
      (add-event receiver event))))
 
 (defn cache-down
   ([receiver] (cache-down receiver nil))
   ([receiver event]
-   (let [events (peek @(:cache receiver))]
+   (let [events (peek (r-get receiver :cache))]
      (when-not events
        (FAIL "cache_down"))
-     (vswap! (:cache receiver) pop)
+     (r-swap! receiver :cache pop)
      (doseq [e events]
        (push-event receiver e))
      (when event
        (add-event receiver event)))))
 
 (defn cache-drop [receiver]
-  (let [events (peek @(:cache receiver))]
+  (let [events (peek (r-get receiver :cache))]
     (when-not events
       (FAIL "cache_drop"))
-    (vswap! (:cache receiver) pop)
+    (r-swap! receiver :cache pop)
     events))
 
 (defn cache-get [receiver type]
-  (let [last-cache (peek @(:cache receiver))]
+  (let [last-cache (peek (r-get receiver :cache))]
     (when (and last-cache
                (seq last-cache)
                (= (:event (first last-cache)) type))
       (first last-cache))))
 
 (defn check-document-start [receiver]
-  (when-let [doc-start @(:document-start receiver)]
+  (when-let [doc-start (r-get receiver :document-start)]
     (send-event receiver doc-start)
-    (vreset! (:document-start receiver) nil)
-    (vreset! (:document-end receiver) (document-end-event))))
+    (r-set! receiver :document-start nil)
+    (r-set! receiver :document-end (document-end-event))))
 
 (defn check-document-end [receiver]
-  (when-let [doc-end @(:document-end receiver)]
+  (when-let [doc-end (r-get receiver :document-end)]
     (send-event receiver doc-end)
-    (vreset! (:document-end receiver) nil)
-    (vreset! (:tag-map receiver) {})
-    (vreset! (:document-start receiver) (document-start-event))))
+    (r-set! receiver :document-end nil)
+    (r-set! receiver :tag-map {})
+    (r-set! receiver :document-start (document-start-event))))
 
 ;; Unescape maps for double-quoted strings
 (def unescapes
@@ -257,7 +258,7 @@
 ;; Receiver callbacks
 ;; NOTE: the parser memoizes flow-context rules (parser/memo-rules) and
 ;; replays their receiver effects from a recording. That recording only
-;; validates and restores the receiver volatiles in parser/memo-vol-keys.
+;; validates and restores the receiver volatiles in parser/memo-vols.
 ;; A handler for a rule reachable from flow content must not read or
 ;; write receiver state outside those volatiles and the event buffers,
 ;; or memo replay goes stale.
@@ -266,9 +267,9 @@
    "try__l_yaml_stream"
    (fn [receiver o]
      (add-event receiver (stream-start-event))
-     (vreset! (:tag-map receiver) {})
-     (vreset! (:document-start receiver) (document-start-event))
-     (vreset! (:document-end receiver) nil))
+     (r-set! receiver :tag-map {})
+     (r-set! receiver :document-start (document-start-event))
+     (r-set! receiver :document-end nil))
 
    "got__l_yaml_stream"
    (fn [receiver o]
@@ -278,29 +279,29 @@
    ;; YAML version
    "got__ns_yaml_version"
    (fn [receiver o]
-     (when (:version @(:document-start receiver))
+     (when (:version (r-get receiver :document-start))
        (die "Multiple %YAML directives not allowed"))
-     (vswap! (:document-start receiver) assoc :version (:text o)))
+     (r-swap! receiver :document-start assoc :version (:text o)))
 
    ;; Tag handling
    "got__c_tag_handle"
    (fn [receiver o]
-     (vreset! (:tag-handle receiver) (:text o)))
+     (r-set! receiver :tag-handle (:text o)))
 
    "got__ns_tag_prefix"
    (fn [receiver o]
-     (vswap! (:tag-map receiver) assoc @(:tag-handle receiver) (:text o)))
+     (r-swap! receiver :tag-map assoc (r-get receiver :tag-handle) (:text o)))
 
    ;; Document markers
    "got__c_directives_end"
    (fn [receiver o]
      (check-document-end receiver)
-     (vswap! (:document-start receiver) assoc :explicit true))
+     (r-swap! receiver :document-start assoc :explicit true))
 
    "got__c_document_end"
    (fn [receiver o]
-     (when @(:document-end receiver)
-       (vswap! (:document-end receiver) assoc :explicit true))
+     (when (r-get receiver :document-end)
+       (r-swap! receiver :document-end assoc :explicit true))
      (check-document-end receiver))
 
    ;; Flow mapping
@@ -347,8 +348,8 @@
    (fn [receiver o]
      (let [events (cache-drop receiver)
            event (first events)]
-       (vreset! (:anchor receiver) (:anchor event))
-       (vreset! (:tag receiver) (:tag event))))
+       (r-set! receiver :anchor (:anchor event))
+       (r-set! receiver :tag (:tag event))))
 
    ;; Compact mapping
    "try__ns_l_compact_mapping"
@@ -460,7 +461,7 @@
    ;; Literal block scalar
    "got__l_empty"
    (fn [receiver o]
-     (when @(:in-scalar receiver)
+     (when (r-get receiver :in-scalar)
        (add-event receiver (cache-text ""))))
 
    "got__l_nb_literal_text__all__rep2"
@@ -498,26 +499,26 @@
    ;; Folded block scalar
    "got__ns_char"
    (fn [receiver o]
-     (when @(:in-scalar receiver)
-       (vreset! (:first receiver) (:text o))))
+     (when (r-get receiver :in-scalar)
+       (r-set! receiver :first (:text o))))
 
    "got__s_white"
    (fn [receiver o]
-     (when @(:in-scalar receiver)
-       (vreset! (:first receiver) (:text o))))
+     (when (r-get receiver :in-scalar)
+       (r-set! receiver :first (:text o))))
 
    "got__s_nb_folded_text__all__rep"
    (fn [receiver o]
-     (add-event receiver (cache-text (str @(:first receiver) (:text o)))))
+     (add-event receiver (cache-text (str (r-get receiver :first) (:text o)))))
 
    "got__s_nb_spaced_text__all__rep"
    (fn [receiver o]
-     (add-event receiver (cache-text (str @(:first receiver) (:text o)))))
+     (add-event receiver (cache-text (str (r-get receiver :first) (:text o)))))
 
    "try__c_l_folded"
    (fn [receiver o]
      (set-scalar-mode! receiver true)
-     (vreset! (:first receiver) "")
+     (r-set! receiver :first "")
      (cache-up receiver))
 
    "got__c_l_folded"
@@ -564,19 +565,19 @@
    ;; Block collection properties cleanup
    "not__s_l_block_collection__all__rep__all__any__all"
    (fn [receiver o]
-     (vreset! (:tag receiver) nil)
-     (vreset! (:anchor receiver) nil))
+     (r-set! receiver :tag nil)
+     (r-set! receiver :anchor nil))
 
    ;; Anchor property
    "got__c_ns_anchor_property"
    (fn [receiver o]
-     (vreset! (:anchor receiver) (subs (:text o) 1)))
+     (r-set! receiver :anchor (subs (:text o) 1)))
 
    ;; Tag property
    "got__c_ns_tag_property"
    (fn [receiver o]
      (let [tag (:text o)
-           tag-map @(:tag-map receiver)
+           tag-map (r-get receiver :tag-map)
            resolved-tag
            (cond
              ;; Verbatim tag: !<tag>
@@ -608,7 +609,7 @@
            resolved-tag (str/replace resolved-tag #"%([0-9a-fA-F]{2})"
                                      (fn [[_ hex]]
                                        (hex->char hex)))]
-       (vreset! (:tag receiver) resolved-tag)))
+       (r-set! receiver :tag resolved-tag)))
 
    ;; Alias node
    "got__c_ns_alias_node"
