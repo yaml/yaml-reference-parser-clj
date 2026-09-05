@@ -30,6 +30,33 @@
      :glj @(:chars parser)
      :lg @(:input parser)))
 
+;; Text of the input between two char positions. On :glj subs on a Go
+;; string rescans the prefix on every call (O(pos), and it decodes
+;; UTF-8 rune by rune once the input has any non-ASCII text), which
+;; made callback text extraction quadratic in the input size. Instead
+;; slice the string by byte offsets: char positions are byte offsets
+;; when the input is pure ASCII, otherwise through the char-to-byte
+;; offset table built once per parse.
+(defn- text-between [parser pos end]
+  #?(:clj (subs @(:input parser) pos end)
+     :glj (if-let [offsets @(:offsets parser)]
+            (go/slice @(:input parser) (nth offsets pos) (nth offsets end))
+            (go/slice @(:input parser) pos end))
+     :lg (subs @(:input parser) pos end)))
+
+;; Char index to UTF-8 byte offset table (n+1 entries) for :glj.
+#?(:glj (defn- byte-offsets [chars]
+          (let [n (count chars)]
+            (loop [i 0 b 0 acc (transient [0])]
+              (if (< i n)
+                (let [c (int (nth chars i))
+                      b (+ b (cond (< c 0x80) 1
+                                   (< c 0x800) 2
+                                   (< c 0x10000) 3
+                                   :else 4))]
+                  (recur (inc i) b (conj! acc b)))
+                (persistent! acc))))))
+
 ;; TRACE flag from environment
 (def TRACE
   #?(:clj (Boolean/parseBoolean (or (env "TRACE") "false"))
@@ -96,7 +123,7 @@
   #?(:clj (java.util.HashMap.) :glj {} :lg {}))
 
 #?(:clj
-   (defrecord Parser [receiver input chars pos end state memo
+   (defrecord Parser [receiver input chars offsets pos end state memo
                       cb-roots cb-roots-all cb-roots-base cb-chains
                       trace-num trace-line trace-on trace-off trace-info]))
 
@@ -106,6 +133,7 @@
   (let [fields {:receiver (volatile! receiver)
                 :input (volatile! "")
                 :chars (volatile! nil)
+                :offsets (volatile! nil)
                 :pos (volatile! 0)
                 :end (volatile! 0)
                 :state (volatile! [])
@@ -268,9 +296,8 @@
 (defn receive [parser node type pos]
   (when-let [receiver-fn (get (:cbs node) type)]
     (let [curr-pos @(:pos parser)
-          input @(:input parser)
           text (if (<= pos curr-pos)
-                 (subs input pos curr-pos)
+                 (text-between parser pos curr-pos)
                  "")]
       (receiver-fn @(:receiver parser)
                    {:text text
@@ -1595,11 +1622,10 @@
         (loop [i (dec (count state))]
           (when (> i 0)
             (if (:end (nth state i))
-              (let [{:keys [beg end]} (nth state i)
-                    input @(:input p)]
+              (let [{:keys [beg end]} (nth state i)]
                 ;; Handle case where beg > end (return empty string like JS)
                 (if (<= beg end)
-                  (subs input beg end)
+                  (text-between p beg end)
                   ""))
               (do
                 (when (= i 1)
@@ -1829,7 +1855,11 @@
                 input
                 (str input "\n"))]
     (vreset! (:input parser) input)
-    #?(:glj (vreset! (:chars parser) (vec input)))
+    #?(:glj (let [chars (vec input)]
+              (vreset! (:chars parser) chars)
+              (vreset! (:offsets parser)
+                       (when (not= (go/len input) (count chars))
+                         (byte-offsets chars)))))
     (vreset! (:end parser) (count input))
     (vreset! (:pos parser) 0)
     (vreset! (:state parser) [])
