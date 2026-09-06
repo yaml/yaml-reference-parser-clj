@@ -11,6 +11,14 @@ include $M/perl.mk
 include $M/clean.mk
 include $M/shell.mk
 
+# Clojars credentials for 'make release' come from the environment or
+# from the clojars user and token keys in this file:
+PUBLISH-SECRETS := $(HOME)/.publish-secrets
+CLOJARS-USER = $${CLOJARS_USERNAME:-$$($(YS) -e '.clojars.user:say' \
+  $(PUBLISH-SECRETS) 2>/dev/null || true)}
+CLOJARS-TOKEN = $${CLOJARS_PASSWORD:-$$($(YS) -e '.clojars.token:say' \
+  $(PUBLISH-SECRETS) 2>/dev/null || true)}
+
 export HOME := $(LOCAL-HOME)
 
 TEST-SUITE := test/suite
@@ -54,14 +62,19 @@ jar: $(PERL) $(CLOJURE)
 deploy: $(PERL) $(CLOJURE)
 	$(CLOJURE) -T:build deploy
 
-release: $(PERL) $(CLOJURE)
+release: $(PERL) $(CLOJURE) $(YS)
 	@[ -n "$(VERSION)" ] || { echo "usage: make release VERSION=x.y.z"; exit 1; }
-	@[ -n "$$CLOJARS_USERNAME" ] && [ -n "$$CLOJARS_PASSWORD" ] || \
-	  { echo "CLOJARS_USERNAME and CLOJARS_PASSWORD must be set"; exit 1; }
 	@git diff --quiet && git diff --cached --quiet || \
 	  { echo "git tree not clean"; exit 1; }
-	$(MAKE) test
-	$(CLOJURE) -T:build deploy
+	@user="$(CLOJARS-USER)"; token="$(CLOJARS-TOKEN)"; \
+	[ -n "$$user" ] && [ -n "$$token" ] || { \
+	  echo "Set CLOJARS_USERNAME and CLOJARS_PASSWORD" \
+	    "or clojars.user and clojars.token in $(PUBLISH-SECRETS)"; \
+	  exit 1; \
+	}; \
+	$(MAKE) test && \
+	CLOJARS_USERNAME=$$user CLOJARS_PASSWORD=$$token \
+	  $(CLOJURE) -T:build deploy
 	git tag v$(VERSION)
 	@echo "Released $(VERSION) to Clojars. Now run: git push origin main v$(VERSION)"
 
