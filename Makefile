@@ -13,7 +13,8 @@ include $M/shell.mk
 
 # Clojars credentials for 'make release' come from the environment or
 # from the clojure user and token keys in this file:
-PUBLISH-SECRETS := $(HOME)/.publish-secrets
+REAL-HOME := $(HOME)
+PUBLISH-SECRETS := $(REAL-HOME)/.publish-secrets
 CLOJARS-USER = $${CLOJARS_USERNAME:-$$($(YS) -e '.clojure.user:say' \
   $(PUBLISH-SECRETS) 2>/dev/null || true)}
 CLOJARS-TOKEN = $${CLOJARS_PASSWORD:-$$($(YS) -e '.clojure.token:say' \
@@ -74,8 +75,8 @@ release: $(PERL) $(CLOJURE) $(YS)
 	$(MAKE) test
 	CLOJARS_USERNAME="$(CLOJARS-USER)" CLOJARS_PASSWORD="$(CLOJARS-TOKEN)" \
 	  $(CLOJURE) -T:build deploy
-	git tag -a v$(VERSION) -m "Release v$(VERSION)"
-	git push origin HEAD:main v$(VERSION)
+	HOME=$(REAL-HOME) git tag -a v$(VERSION) -m "Release v$(VERSION)"
+	HOME=$(REAL-HOME) git push origin HEAD:main v$(VERSION)
 	@echo "Released $(VERSION) to Clojars and pushed main and v$(VERSION)"
 
 deploy-lein: $(PERL) $(LEIN)
