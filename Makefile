@@ -12,11 +12,11 @@ include $M/clean.mk
 include $M/shell.mk
 
 # Clojars credentials for 'make release' come from the environment or
-# from the clojars user and token keys in this file:
+# from the clojure user and token keys in this file:
 PUBLISH-SECRETS := $(HOME)/.publish-secrets
-CLOJARS-USER = $${CLOJARS_USERNAME:-$$($(YS) -e '.clojars.user:say' \
+CLOJARS-USER = $${CLOJARS_USERNAME:-$$($(YS) -e '.clojure.user:say' \
   $(PUBLISH-SECRETS) 2>/dev/null || true)}
-CLOJARS-TOKEN = $${CLOJARS_PASSWORD:-$$($(YS) -e '.clojars.token:say' \
+CLOJARS-TOKEN = $${CLOJARS_PASSWORD:-$$($(YS) -e '.clojure.token:say' \
   $(PUBLISH-SECRETS) 2>/dev/null || true)}
 
 export HOME := $(LOCAL-HOME)
@@ -68,7 +68,7 @@ release: $(PERL) $(CLOJURE) $(YS)
 	  { echo "git tree not clean"; exit 1; }
 	@[ -n "$(CLOJARS-USER)" ] && [ -n "$(CLOJARS-TOKEN)" ] || { \
 	  echo "Set CLOJARS_USERNAME and CLOJARS_PASSWORD" \
-	    "or clojars.user and clojars.token in $(PUBLISH-SECRETS)"; \
+	    "or clojure.user and clojure.token in $(PUBLISH-SECRETS)"; \
 	  exit 1; \
 	}
 	$(MAKE) test
