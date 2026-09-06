@@ -66,14 +66,13 @@ release: $(PERL) $(CLOJURE) $(YS)
 	@[ -n "$(VERSION)" ] || { echo "usage: make release VERSION=x.y.z"; exit 1; }
 	@git diff --quiet && git diff --cached --quiet || \
 	  { echo "git tree not clean"; exit 1; }
-	@user="$(CLOJARS-USER)"; token="$(CLOJARS-TOKEN)"; \
-	[ -n "$$user" ] && [ -n "$$token" ] || { \
+	@[ -n "$(CLOJARS-USER)" ] && [ -n "$(CLOJARS-TOKEN)" ] || { \
 	  echo "Set CLOJARS_USERNAME and CLOJARS_PASSWORD" \
 	    "or clojars.user and clojars.token in $(PUBLISH-SECRETS)"; \
 	  exit 1; \
-	}; \
-	$(MAKE) test && \
-	CLOJARS_USERNAME=$$user CLOJARS_PASSWORD=$$token \
+	}
+	$(MAKE) test
+	CLOJARS_USERNAME="$(CLOJARS-USER)" CLOJARS_PASSWORD="$(CLOJARS-TOKEN)" \
 	  $(CLOJURE) -T:build deploy
 	git tag -a v$(VERSION) -m "Release v$(VERSION)"
 	git push origin HEAD:main v$(VERSION)
