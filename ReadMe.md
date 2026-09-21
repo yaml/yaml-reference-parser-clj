@@ -3,13 +3,13 @@
 Pure Clojure YAML 1.2 reference parser, packaged for Maven/Clojars as:
 
 ```clojure
-org.yamlstar/yaml-parser {:mvn/version "0.2.0"}
+org.yamlstar/yaml-parser {:mvn/version "0.2.5"}
 ```
 
 Leiningen:
 
 ```clojure
-[org.yamlstar/yaml-parser "0.2.0"]
+[org.yamlstar/yaml-parser "0.2.5"]
 ```
 
 ## Usage
@@ -41,7 +41,7 @@ make deps
 make grammar
 make test
 make jar
-VERSION=0.2.0 make deploy
+VERSION=0.2.5 make deploy
 ```
 
 The Makefile uses https://github.com/makeplus/makes to install local `bb`,
