@@ -35,20 +35,28 @@ MAKES-REALCLEAN := \
   $(TEST-SUITE) \
 
 
-grammar: $(YAML-GRAMMAR-CLJ)
+grammar: $(YAML-GRAMMAR-CLJ) src/yaml_parser/canonical.cljc
 
 $(YAML-GRAMMAR-CLJ): $(YAML-GRAMMAR-YAML) util/generate-yaml-grammar $(YS)
 	util/generate-yaml-grammar \
 	  --from $< \
 	  --namespace yaml-parser > $@
 
+src/yaml_parser/canonical.cljc: $(YAML-GRAMMAR-YAML) util/generate-yaml-grammar $(YS)
+	util/generate-yaml-grammar --from $< --namespace yaml-parser \
+	  --canonical > $@
+
 test: unit-test suite-test
 
-unit-test: $(BB)
+unit-test: $(BB) grammar
 	$(BB) -cp src:test -m yaml-parser.core-test
 
 suite-test: $(BB) $(PERL) grammar $(TEST-SUITE)
 	BABASHKA_CLASSPATH=src:test prove -v test/*.t
+
+test-overrides: $(BB) $(PERL) grammar $(TEST-SUITE)
+	YAML_PARSER_TEST_OVERRIDES=1 BABASHKA_CLASSPATH=src:test \
+	  prove -v test/*.t
 
 $(TEST-SUITE):
 	mkdir -p $@

@@ -5,12 +5,13 @@ defn main(*args):
   when-not opts.from:
     die: 'Usage: generate-yaml-grammar --from <spec.yaml>
           [--rule <top-rule>] [--namespace <prefix>]
-          [--no-fuse] [--dump-classes]'
+          [--no-fuse] [--canonical] [--dump-classes]'
   spec-text =: read(opts.from)
   if opts.dump-classes:
     then: dump-classes(spec-text)
     else:
-      say: gen-grammar(spec-text opts.rule opts.namespace opts.no-fuse)
+      say: gen-grammar(
+        spec-text opts.rule opts.namespace opts.no-fuse opts.canonical)
 
 REP-COUNT =: atom(0)
 
@@ -42,6 +43,8 @@ defn parse-args-step(opts args):
           parse-args-step: opts.assoc(:namespace subs(arg 12)) more
         arg == '--no-fuse':
           parse-args-step: opts.assoc(:no-fuse true) more
+        arg == '--canonical':
+          parse-args-step: merge(opts {:canonical true :no-fuse true}) more
         arg == '--dump-classes':
           parse-args-step: opts.assoc(:dump-classes true) more
         else:
@@ -50,7 +53,7 @@ defn parse-args-step(opts args):
               "Unknown argument:\ $arg"
               {:arg arg}
 
-defn gen-grammar(spec-text top ns-prefix no-fuse=false):
+defn gen-grammar(spec-text top ns-prefix no-fuse=false canonical=false):
   spec =: yaml/load(spec-text)
   comments =: get-comments(spec-text)
   nums =: build-nums(spec)
@@ -59,21 +62,28 @@ defn gen-grammar(spec-text top ns-prefix no-fuse=false):
   classes =:
     when-not no-fuse:
       build-class-table(spec)
-  head =: gen-grammar-head(top:rule-name ns-prefix)
+  suffix =: if(canonical 'canonical' 'grammar')
+  head =: gen-grammar-head(top:rule-name ns-prefix suffix)
   declarations =: rule-names.map(\("  $(rule-name(_))")):text:chomp
   rules =:
     rule-names.map(\(gen-rule(spec nums comments classes _))):join
+  registry =: rule-names.map(registry-rule).join("\n")
   =>: |-
     $head
     (declare
     $declarations)
 
     $rules
+    (def PRODUCTIONS {
+    $registry})
 
-defn gen-grammar-head(top-name ns-prefix): |
+defn registry-rule(rule):
+  =>: "  :$rule $(rule-name(rule))"
+
+defn gen-grammar-head(top-name ns-prefix suffix): |
   ;; This grammar was generated from https://yaml.org/spec/1.2/spec.html
 
-  (ns $ns-prefix.grammar
+  (ns $ns-prefix.$suffix
     (:refer-clojure :exclude [empty])
     (:require [$ns-prefix.parser :as p]
               [$ns-prefix.prelude
@@ -294,10 +304,10 @@ defn gen-rule(spec nums comments classes name):
   has-flip =: has-text?(rule-body 'p/flip')
   cacheable =: (setm == '') && has-flip.!
   ranges =: classes && classes.get(name)
-  gate-first =: GATE-FIRST.get(name)
-  gate-sep =: GATE-AFTER-SEP.get(name)
-  gate-inline =: GATE-INLINE.get(name)
-  gate-args =: GATE-ARGS.get(name)
+  gate-first =: classes && GATE-FIRST.$name
+  gate-sep =: classes && GATE-AFTER-SEP.$name
+  gate-inline =: classes && GATE-INLINE.$name
+  gate-args =: classes && GATE-ARGS.$name
   # The range vector is converted once per rule (p/range-table) and
   # bound as gate-ranges in the rule's let.
   gate-ranges =:
@@ -314,7 +324,7 @@ defn gen-rule(spec nums comments classes name):
       gate-inline: '(p/ahead-inline? parser gate-ranges)'
       else: nil
   cond:
-    name == 'b-break':
+    classes && (name == 'b-break'):
       # Fused in the engine: CRLF | CR | LF as one leaf matcher (see
       # p/brk), replacing the 3-alternative combinator tree that
       # tried CR twice before matching the common LF.
@@ -327,42 +337,42 @@ defn gen-rule(spec nums comments classes name):
                  (when DEBUG (debug-rule "$rule-name-str"))
                  (body parser))
                nil))))
-    name == 'nb-ns-plain-in-line':
+    classes && (name == 'nb-ns-plain-in-line'):
       # Fused in the engine: the ( s-white* ns-plain-char(c) )* line
       # scan as one leaf matcher per safe-class (see p/plain-in-line
       # for the semantics and the FUSE-BARRIER soundness argument).
       # ns-plain-safe-out = ns-char; ns-plain-safe-in = ns-char minus
       # c-flow-indicator; context mapping per ns-plain-safe [127].
       gen-plain-in-line-rule: comment rule-name-str classes
-    name == 'ns-plain-first':
+    classes && (name == 'ns-plain-first'):
       # Fused in the engine: one leaf per safe-class (see
       # p/plain-first), replacing the any/but/all/chk tree that was
       # built and walked once per plain scalar.
       gen-plain-first-rule: comment rule-name-str classes
-    name == 'nb-single-one-line':
+    classes && (name == 'nb-single-one-line'):
       # Fused single-quoted line scans (see p/squo-scan): keep true =
       # nb-single-char*, keep false = ( s-white* ns-single-char )*
       # with trailing whites dropped. No rule in either subtree has
       # receiver callbacks.
       gen-squo-scan-rule: comment rule-name-str classes 'true'
-    name == 'nb-ns-single-in-line':
+    classes && (name == 'nb-ns-single-in-line'):
       gen-squo-scan-rule: comment rule-name-str classes 'false'
-    name == 'nb-double-one-line':
+    classes && (name == 'nb-double-one-line'):
       # Fused double-quoted line scans (see p/dquo-scan): same shapes
       # as the single-quoted pair, with c-ns-esc-char validated
       # inline from the escape and hex classes. No rule in either
       # subtree has receiver callbacks.
       gen-dquo-scan-rule: comment rule-name-str classes 'true'
-    name == 'nb-ns-double-in-line':
+    classes && (name == 'nb-ns-double-in-line'):
       gen-dquo-scan-rule: comment rule-name-str classes 'false'
-    name == 's-indent-lt':
+    classes && (name == 's-indent-lt'):
       # Fused indent checks (see p/indent-cmp for why the comparison
       # collapses to a sign test on n: p/match reads the final
       # zero-width s-space iteration, so len is always 0).
       gen-indent-cmp-rule: comment rule-name-str '(pos? n)'
-    name == 's-indent-le':
+    classes && (name == 's-indent-le'):
       gen-indent-cmp-rule: comment rule-name-str '(not (neg? n))'
-    name == 's-separate-in-line':
+    classes && (name == 's-separate-in-line'):
       # Fused separation: s-white+ | start-of-line as one leaf.
       str: |+
         ${comment}(def $rule-name-str
@@ -373,7 +383,7 @@ defn gen-rule(spec nums comments classes name):
                  (when DEBUG (debug-rule "$rule-name-str"))
                  (body parser))
                nil))))
-    name == 's-l-comments':
+    classes && (name == 's-l-comments'):
       # Fused comment-block scanner (see p/comments-scan for the
       # exact s-b-comment/l-comment semantics it preserves).
       str: |+
@@ -385,7 +395,7 @@ defn gen-rule(spec nums comments classes name):
                  (when DEBUG (debug-rule "$rule-name-str"))
                  (body parser))
                nil))))
-    name == 's-separate-lines':
+    classes && (name == 's-separate-lines'):
       # Fused separation-across-lines scanner (see p/sep-lines),
       # cached per n like the other args rules.
       str: |+

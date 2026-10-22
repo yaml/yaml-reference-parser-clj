@@ -5,6 +5,8 @@
 
 (ns yaml-test-suite
   (:require [yaml-parser.parser :as p]
+            [yaml-parser.core :as core]
+            [yaml-parser.canonical :as canonical]
             [yaml-parser.test-receiver :as tr]
             [yaml-parser.grammar]
             [clj-yaml.core :as yaml]
@@ -25,7 +27,11 @@
 ;; Parse YAML and return events or nil on error
 (defn parse-yaml [yaml-text]
   (let [receiver (tr/make-test-receiver)
-        parser (p/make-parser receiver)]
+        parser (if (System/getenv "YAML_PARSER_TEST_OVERRIDES")
+                 (core/make-parser receiver
+                   {:productions
+                    {:s-space (fn [parser] (canonical/s_space parser))}})
+                 (p/make-parser receiver))]
     (try
       (p/parse parser yaml-text)
       (tr/output receiver)

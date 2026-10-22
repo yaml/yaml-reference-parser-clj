@@ -96,14 +96,13 @@
 
 ;; Frame-shape-sensitive subtrees. set* writes :m/:t into ancestor
 ;; frames positionally and stops at the s_l_block_scalar frame; p/match
-;; scans for the deepest frame with :end set, at its one remaining
-;; grammar site (c_indentation_indicator, inside s_l_block_scalar;
-;; s_indent_lt/le are fused into p/indent-cmp and no longer read it).
+;; scans for the deepest frame with :end set in block scalar headers
+;; and in the canonical s_indent_lt/le productions.
 ;; Entering this rule sets :full on the frame (inherited like :doc),
 ;; which keeps every descendant on the slow path so the stack shape
 ;; those readers see is unchanged.
 (def full-frame-roots
-  #{"s_l_block_scalar"})
+  #{"s_l_block_scalar" "s_indent_lt" "s_indent_le"})
 
 ;; Block scalar CONTENT has no set*/match readers (they all live in the
 ;; header, fully parsed before content starts), so clear :full there.
@@ -208,7 +207,7 @@
 ;; the keyword forms.
 #?(:clj
    (defrecord Parser [receiver input chars offsets pos end state memo
-                      cb-roots cb-roots-all cb-roots-base cb-chains
+                      cb-roots cb-roots-all cb-roots-base cb-chains productions grammar
                       trace-num trace-line trace-on trace-off trace-info])
    :default nil)
 

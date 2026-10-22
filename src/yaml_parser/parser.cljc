@@ -122,8 +122,12 @@
 
 ;; Parser state - uses volatiles for mutable state. On :clj the holder
 ;; is a record so the per-call field reads are direct.
-(defn make-parser [receiver]
+(defn make-parser
+  ([receiver] (make-parser receiver {}))
+  ([receiver {:keys [productions grammar]}]
   (let [fields {:receiver (volatile! receiver)
+                :productions (volatile! productions)
+                :grammar (volatile! grammar)
                 :input (volatile! "")
                 :chars (volatile! nil)
                 :offsets (volatile! nil)
@@ -143,7 +147,7 @@
         parser #?(:clj (map->Parser fields) :default fields)]
     ;; Link parser to receiver (stores parser directly in the receiver copy, not as atom)
     (p-swap! parser :receiver assoc :parser parser)
-    parser))
+    parser)))
 
 ;; State management
 (defn state-curr [parser]
@@ -173,9 +177,8 @@
 
 ;; Frame-shape-sensitive subtrees. set* writes :m/:t into ancestor
 ;; frames positionally and stops at the s_l_block_scalar frame; p/match
-;; scans for the deepest frame with :end set, at its one remaining
-;; grammar site (c_indentation_indicator, inside s_l_block_scalar;
-;; s_indent_lt/le are fused into p/indent-cmp and no longer read it).
+;; scans for the deepest frame with :end set in block scalar headers
+;; and in the canonical s_indent_lt/le productions.
 ;; Entering this rule sets :full on the frame (inherited like :doc),
 ;; which keeps every descendant on the slow path so the stack shape
 ;; those readers see is unchanged.
@@ -461,12 +464,19 @@
     (FAIL (str "Calling '" trace "' returned '" (typeof* value)
                "' instead of '" type "'"))))
 
+(defn- production [parser func]
+  (if-let [overrides (p-get parser :productions)]
+    (if-let [r (rule-of func)]
+      (get overrides (rule-trace r) func)
+      func)
+    func))
+
 ;; The central call mechanism
 (defn call
   ([parser func] (call parser func "boolean"))
   ([parser func type]
    (let [fvec (when (vector? func) func)
-         func (if fvec (nth fvec 0) func)]
+         func (production parser (if fvec (nth fvec 0) func))]
      ;; If func is a number or string, return it directly
      (cond
        (number? func) func
@@ -666,7 +676,7 @@
   ([parser f] (invoke parser f "boolean"))
   ([parser f type]
   (let [fvec (when (vector? f) f)
-        func (if fvec (nth fvec 0) f)
+        func (production parser (if fvec (nth fvec 0) f))
         r (rule-of func)]
     (if (and FAST
              r
@@ -697,7 +707,7 @@
                       (func parser))]
               (if (or (fn? v) (vector? v))
                 (let [fvec (when (vector? v) v)
-                      func (if fvec (nth fvec 0) v)
+                      func (production parser (if fvec (nth fvec 0) v))
                       r (rule-of func)]
                   (if (and r
                            (rule-direct? r))
@@ -743,14 +753,25 @@
   (or (end-of-stream* parser)
       (and (:doc (state-curr parser))
            (start-of-line* parser)
-           #?(:clj (doc-end-marker? (input* parser) (p-get parser :pos))
+           (if-let [rule (get (p-get parser :productions) "c_forbidden")]
+             (let [pos (p-get parser :pos)
+                   state (p-get parser :state)]
+               ;; Evaluate the production as lookahead without recursing into
+               ;; the document-boundary guard in its character matchers.
+               (try
+                 (p-set! parser :state (assoc state :doc false))
+                 (boolean (call parser rule))
+                 (finally
+                   (p-set! parser :pos pos)
+                   (p-set! parser :state state))))
+             #?(:clj (doc-end-marker? (input* parser) (p-get parser :pos))
               :glj (doc-end-marker? (input* parser) (p-get parser :pos))
               :lg (let [remaining (subs (p-get parser :input) (p-get parser :pos))
                         prefix (re-find #"^(?:---|\.\.\.)" remaining)]
                     (when prefix
                       (let [after (subs remaining (count prefix))]
                         (or (empty? after)
-                            (re-find #"^\s" after)))))))))
+                            (re-find #"^\s" after))))))))))
 
 ;; Range tables are flat [lo0 hi0 lo1 hi1 ...] sorted vectors of
 ;; inclusive codepoint bounds, computed at grammar-generation time.
@@ -2140,7 +2161,7 @@
     (when TRACE
       (p-set! parser :trace-on (not (trace-start parser))))
 
-    (let [grammar @grammar-top]
+    (let [grammar (or (p-get parser :grammar) @grammar-top)]
       (try
         (let [ok (call parser grammar)]
           (trace-flush parser)

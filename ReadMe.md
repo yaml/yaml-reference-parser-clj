@@ -3,13 +3,13 @@
 Pure Clojure YAML 1.2 reference parser, packaged for Maven/Clojars as:
 
 ```clojure
-org.yamlstar/yaml-parser {:mvn/version "0.2.5"}
+org.yamlstar/yaml-parser {:mvn/version "0.2.6"}
 ```
 
 Leiningen:
 
 ```clojure
-[org.yamlstar/yaml-parser "0.2.5"]
+[org.yamlstar/yaml-parser "0.2.6"]
 ```
 
 ## Usage
@@ -41,7 +41,7 @@ make deps
 make grammar
 make test
 make jar
-VERSION=0.2.5 make deploy
+VERSION=0.2.6 make deploy
 ```
 
 The Makefile uses https://github.com/makeplus/makes to install local `bb`,
@@ -49,3 +49,21 @@ The Makefile uses https://github.com/makeplus/makes to install local `bb`,
 `make test` runs both focused API tests and the upstream `yaml-test-suite`
 TAP runner. `make deploy` publishes to Clojars through `deps-deploy`; `make deploy-lein`
 uses Leiningen.
+
+## Production replacements
+
+`parse` accepts an optional `:productions` map keyed by the specification's
+hyphenated production keywords.
+Each replacement receives the same parser and arguments as the original
+production and returns its normal result or parser combinator.
+Unknown productions and non-function values are rejected.
+
+```clojure
+(yaml-parser/parse input {:productions {:s-separate-in-line my-separation}})
+```
+
+Replacements belong to one parser instance and retain receiver callback
+identities.
+Parses with replacements use the generated canonical grammar, bypassing
+fused scanners and lookahead gates that embed the standard productions.
+`make grammar` generates both grammars from the same specification.

@@ -1,6 +1,8 @@
 (ns yaml-parser.core-test
   (:require [clojure.test :refer [deftest is run-tests testing]]
-            [yaml-parser.core :as yaml-parser]))
+            [yaml-parser.core :as yaml-parser]
+            [yaml-parser.parser :as p]
+            [yaml-parser.canonical :as g]))
 
 (deftest parses-simple-mapping-events
   (testing "a simple block mapping"
@@ -112,6 +114,29 @@
       (is (= depth (count (filter #(= "sequence_end" (:event %)) events))))
       ;; Generous bound: unmemoized this is 2^20 work (minutes)
       (is (< secs 10)))))
+
+(deftest production-overrides-are-local
+  (let [options {:productions
+                 {:ns-plain-one-line
+                  (fn [parser c]
+                    (p/all parser (p/chr parser "@")
+                           (g/ns_plain_one_line parser c)))}}
+        events (yaml-parser/parse "&x !!str @a" options)]
+    (is (= {:event "scalar" :value "@a" :anchor "x"
+            :tag "tag:yaml.org,2002:str"} (nth events 2)))
+    (is (thrown? Exception (yaml-parser/parse "@a")))
+    (is (= "a" (:value (nth (yaml-parser/parse "a") 2))))))
+
+(deftest document-boundary-production-is-configurable
+  (let [events (yaml-parser/parse "foo\n--- bar"
+                 {:productions {:c-forbidden (constantly false)}})]
+    (is (= ["foo --- bar"]
+           (mapv :value (filter #(= "scalar" (:event %)) events))))))
+
+(deftest rejects-invalid-overrides
+  (doseq [productions [42 {:missing identity} {:s-space true}]]
+    (is (thrown? Exception
+          (yaml-parser/parse "a" {:productions productions})))))
 
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'yaml-parser.core-test)]
