@@ -208,7 +208,7 @@
 #?(:clj
    (defrecord Parser [receiver input chars offsets pos end state memo
                       cb-roots cb-roots-all cb-roots-base cb-chains productions grammar
-                      trace-num trace-line trace-on trace-off trace-info])
+                      trace-num trace-line trace-on trace-off trace-info token-trace])
    :default nil)
 
 #?(:clj

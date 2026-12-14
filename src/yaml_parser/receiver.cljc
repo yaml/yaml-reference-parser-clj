@@ -15,7 +15,7 @@
               (String. (Character/toChars cp))
               (str (char cp))))
      :glj (let [[n _] (strconv.ParseInt hex-val 16 32)]
-            (str (go/rune n)))
+            (str (char n)))
      :lg (str (char (read-string (str "16r" hex-val))))))
 
 ;; Event constructors

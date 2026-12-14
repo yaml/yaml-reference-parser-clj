@@ -124,9 +124,10 @@
 ;; is a record so the per-call field reads are direct.
 (defn make-parser
   ([receiver] (make-parser receiver {}))
-  ([receiver {:keys [productions grammar]}]
+  ([receiver {:keys [productions grammar token-trace]}]
   (let [fields {:receiver (volatile! receiver)
                 :productions (volatile! productions)
+                :token-trace (volatile! token-trace)
                 :grammar (volatile! grammar)
                 :input (volatile! "")
                 :chars (volatile! nil)
@@ -472,9 +473,8 @@
     func))
 
 ;; The central call mechanism
-(defn call
-  ([parser func] (call parser func "boolean"))
-  ([parser func type]
+(defn- call-rule
+  [parser func type]
    (let [fvec (when (vector? func) func)
          func (production parser (if fvec (nth fvec 0) func))]
      ;; If func is a number or string, return it directly
@@ -488,13 +488,13 @@
 
          (let [r (rule-of func)
                func (rule-fn r func)
-               trace (if r (rule-trace r) (str func))
+               trace (or (when r (rule-trace r)) (str func))
                flags #?(:bb (long (or (:flags r) (rule-flags trace)))
                         :clj (if r (rule-bits r) (rule-flags trace))
                         :default (long (or (:flags r)
                                            (rule-flags trace))))
                curr (state-curr parser)
-               node (if r
+               node (if (and r (rule-trace r))
                       (node-for parser r curr flags)
                       (frame-node parser (sf-get curr :node) trace flags))
                ;; Frameless additionally requires the parent node to be
@@ -592,6 +592,7 @@
                      receiver (when MEMO (p-get parser :receiver))
                      memo? (and MEMO
                                 bool-type?
+                                (nil? (p-get parser :token-trace))
                                 (pos? (bit-and flags FLAG-MEMO))
                                 (nil? (r-get receiver :callback)))
                      c1 (if memo? (memo-arg-code a1) 0)
@@ -662,7 +663,38 @@
                          value))]
 
                  (state-pop parser)
-                 value)))))))))))
+                 value))))))))))
+
+(defn call
+  ([parser func] (call parser func "boolean"))
+  ([parser func type]
+   (if-let [trace (p-get parser :token-trace)]
+     (let [{:keys [matches]} @trace
+           start (p-get parser :pos)
+           rule (rule-of (if (vector? func) (first func) func))
+           name (when rule (rule-trace rule))
+           tracked? (contains? (:rules @trace) name)
+           opened (when tracked? (:clock (vswap! trace update :clock (fnil inc 0))))
+           value (call-rule parser func type)
+           end (p-get parser :pos)]
+       (if (or (false? value) (nil? value) (< end start))
+         (vswap! trace assoc :matches matches)
+         (do
+           (when tracked?
+             (let [closed (:clock (vswap! trace update :clock inc))]
+               (vswap! trace update :matches conj [name start end opened closed])))
+           (when (>= end (:end @trace))
+             (vswap! trace assoc :end end :prefix (:matches @trace)))))
+       value)
+     (call-rule parser func type))))
+
+(defn- probe [parser f]
+  (if-let [trace (p-get parser :token-trace)]
+    (do
+      (p-set! parser :token-trace nil)
+      (try (invoke parser f)
+           (finally (p-set! parser :token-trace trace))))
+    (invoke parser f)))
 
 ;; Node-to-node invocation. When the current frame's dispatch node is
 ;; not extensible and the frame is not :full, call would take the leaf
@@ -679,6 +711,7 @@
         func (production parser (if fvec (nth fvec 0) f))
         r (rule-of func)]
     (if (and FAST
+             (nil? (p-get parser :token-trace))
              r
              (rule-direct? r)
              (let [top (p-get parser :state)]
@@ -1788,7 +1821,7 @@
                 (p-set! p :pos pos1)
                 (loop [i 1]
                   (if (< i n)
-                    (if (invoke p (nth fv i))
+                    (if (probe p (nth fv i))
                       (do
                         (p-set! p :pos pos1)
                         false)
@@ -1805,7 +1838,7 @@
         (let [pos (p-get p :pos)]
           (when (= type "<=")
             (p-swap! p :pos dec))
-          (let [ok (invoke p expr)]
+          (let [ok (probe p expr)]
             (p-set! p :pos pos)
             (if (= type "!")
               (not ok)
@@ -2135,7 +2168,10 @@
 
 ;; Main parse function
 (defn parse [parser input]
-  (let [input (if (or (empty? input) (str/ends-with? input "\n"))
+  (let [trace (p-get parser :token-trace)
+        input (if (or (some-> trace deref :real-eof)
+                      (empty? input)
+                      (str/ends-with? input "\n"))
                 input
                 (str input "\n"))]
     (p-set! parser :input input)

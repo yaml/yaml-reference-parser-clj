@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is run-tests testing]]
             [yaml-parser.core :as yaml-parser]
             [yaml-parser.parser :as p]
+            [yaml-parser.tokens :as tokens]
             [yaml-parser.canonical :as g]))
 
 (deftest parses-simple-mapping-events
@@ -137,6 +138,93 @@
   (doseq [productions [42 {:missing identity} {:s-space true}]]
     (is (thrown? Exception
           (yaml-parser/parse "a" {:productions productions})))))
+
+(deftest token-stream-covers-the-entire-source
+  (doseq [source ["" "a: b" "hello: 世界 😀\r\n"
+                  "# comment\r\n" "a:\n  - b # comment\n"
+                  "[a, b]# adjacent comment"]]
+    (let [{:keys [tokens]} (tokens/scan source)]
+      (is (= source (apply str (map :text tokens))))
+      (is (= (map :start tokens)
+             (take (count tokens) (cons 0 (map :end tokens)))))
+      (is (= (.codePointCount ^String source 0 (count source))
+             (:end (last tokens) 0))))))
+
+(deftest token-stream-follows-successful-productions
+  (let [source "- x\r\n- [a, \"\\U0001F600\"]"
+        {:keys [tokens events]} (tokens/scan source)]
+    (is (= (yaml-parser/parse source) events))
+    (is (= ["B" "W" "P" "n" "B" "W" "L" "P" "C" "W" "Q" "E" "Q" "l"]
+           (mapv :code tokens)))
+    (is (= ["ns-esc-32-bit"] (keep :variant tokens))))
+  (is (= ["P"] (mapv :code (:tokens (tokens/scan "-1")))))
+  (let [{:keys [tokens error]} (tokens/scan "[a, b]# bad")]
+    (is (string? error))
+    (is (= ["unparsed" "# bad"] ((juxt :token :text) (last tokens))))))
+
+(deftest lexical-signature-keeps-source-and-structure
+  (let [source "apple:  banana   # comment\n"
+        {:keys [lex error]} (tokens/scan source true)]
+    (is (nil? error))
+    (is (= source (apply str (keep :text lex))))
+    (is (= "=:_=_#=$" (apply str (map :code (filter :text lex)))))
+    (is (= "YDNMPNV=vn:_NV=vn_C#=c$pmndy" (apply str (map :code lex))))
+    (is (= ["  " "   "] (mapv :text (filter #(= "_" (:code %)) lex)))))
+  (doseq [[source expected] [["a: &x b" "=:_&=_="]
+                             ["a: !x b" "=:_!=_="]
+                             ["a: *x" "=:_*="]]]
+    (is (= expected (apply str (map :code (filter :text
+                                                  (:lex (tokens/scan source true)))))))))
+
+(deftest lexical-mode-uses-actual-eof
+  (let [source "- |+\n   "
+        leaves (filter :text (:lex (tokens/scan source true)))]
+    (is (= source (apply str (map :text leaves))))
+    (is (= 8 (:end (last leaves))))
+    (is (= 1 (count (filter #(= "\n" (:text %)) leaves)))))
+  (let [{:keys [lex error]} (tokens/scan "[a,b]# bad" true)]
+    (is (string? error))
+    (is (= "=REST" (:alias (last (filter :text lex)))))
+    (is (= "[a,b]# bad" (apply str (keep :text lex))))))
+
+(deftest lexical-aliases-follow-the-source
+  (let [source "a: |2+\r\n  one\rb: 'it''s' # note\n"
+        {:keys [lex error]} (tokens/scan source true)]
+    (is (nil? error))
+    (is (= source (apply str (keep :text lex))))
+    (is (= ["=INUM" "^PLUS" "^CRLF" "=NL"
+            "^SQUOT" "^SQUOT" "^SQUOT" "^SQUOT"
+            "+CMNT" "^HASH" "-CMNT" "^LF"]
+           (filter #{"=INUM" "^PLUS" "^CRLF" "=NL" "^SQUOT"
+                     "+CMNT" "^HASH" "-CMNT" "^LF"}
+                   (map :alias lex)))))
+  (let [source "\"one \\\n two\""
+        leaves (filter :text (:lex (tokens/scan source true)))]
+    (is (= source (apply str (keep :text leaves))))
+    (is (= ["^DQUOT" "=TEXT" "^BACK" "^LF" "=WS" "=TEXT" "^DQUOT"]
+           (mapv :alias leaves)))))
+
+(deftest lexical-directives-and-tag-handles
+  (let [source (str "%YAML 1.2\r\n%TAG !e! tag:example.org,2026:\r"
+                    "---\n!e!item value\n")
+        {:keys [lex error]} (tokens/scan source true)
+        signature (apply str (map :code lex))]
+    (is (nil? error))
+    (is (= source (apply str (keep :text lex))))
+    (is (clojure.string/starts-with? signature
+          "YDU%=_=↵uU%=_H!=!h_X=x←uB"))
+    (is (clojure.string/includes? signature "TH!=!h=t"))
+    (is (= ["+STR" "-STR"] (mapv :alias [(first lex) (last lex)])))))
+
+(deftest lexical-scopes-wrap-every-document
+  (let [source "--- a\n...\n--- b\n--- c\n"
+        {:keys [lex error]} (tokens/scan source true)
+        doc-tokens (filter #{"+DOC" "=HEAD" "=FOOT" "-DOC"} (map :alias lex))]
+    (is (nil? error))
+    (is (= source (apply str (keep :text lex))))
+    (is (= ["+DOC" "=HEAD" "-DOC" "=FOOT"
+            "+DOC" "=HEAD" "-DOC" "+DOC" "=HEAD" "-DOC"]
+           doc-tokens))))
 
 (defn -main [& _]
   (let [{:keys [fail error]} (run-tests 'yaml-parser.core-test)]
